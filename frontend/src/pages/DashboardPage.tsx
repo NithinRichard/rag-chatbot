@@ -1,0 +1,525 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import { LogOut, Menu, Moon, Plus, Settings, Sun, Trash2, X } from "lucide-react";
+import { DocumentList } from "../components/DocumentList";
+import { FileUpload } from "../components/FileUpload";
+import { ChatWindow, type ChatWindowHandle } from "../components/ChatWindow";
+import { ConversationList } from "../components/ConversationList";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { useAuth } from "../lib/auth";
+import {
+  useApplyConversationTitle,
+  useConversation,
+  useConversations,
+  useCreateConversationMutation,
+  useDeleteConversationMutation,
+  useDocuments,
+  useInvalidateConversation,
+  useRenameConversationMutation,
+  useStats,
+} from "../lib/queries";
+import { useChat } from "../hooks/useChat";
+import { useHotkeys } from "../hooks/useHotkeys";
+import { useTheme } from "../hooks/useTheme";
+import { useToast } from "../lib/toast";
+import type { Conversation } from "../lib/api";
+
+export function DashboardPage() {
+  const { user, logout } = useAuth();
+  const toast = useToast();
+  const [params, setParams] = useSearchParams();
+  const { data: documents } = useDocuments();
+  const { data: stats } = useStats();
+  const { data: conversations = [], isLoading: convsLoading } = useConversations();
+  const { theme, toggle: toggleTheme } = useTheme();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<Conversation | null>(null);
+
+  const activeConvId = params.get("conv");
+  const urlSearchAll = params.get("all") === "1";
+  const urlDocId = urlSearchAll ? null : params.get("doc");
+
+  const { data: activeConv } = useConversation(activeConvId);
+
+  // Effective scope: prefer the active conversation's scope, fallback to URL.
+  const scopeDocId = activeConv ? activeConv.doc_id : urlDocId;
+  const scopeSearchAll = activeConv ? activeConv.search_all : urlSearchAll;
+
+  const createConvMut = useCreateConversationMutation();
+  const renameConvMut = useRenameConversationMutation();
+  const deleteConvMut = useDeleteConversationMutation();
+  const invalidateConv = useInvalidateConversation();
+  const applyTitle = useApplyConversationTitle();
+
+  const initialMessages = activeConv?.messages;
+
+  const { messages, isStreaming, askQuestion, regenerate, stop } = useChat({
+    conversationId: activeConvId,
+    initialMessages,
+    onTurnComplete: invalidateConv,
+    onTitleUpdate: applyTitle,
+  });
+
+  const chatHandleRef = useRef<ChatWindowHandle | null>(null);
+  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+
+  const selectedDoc = useMemo(() => {
+    if (!scopeDocId || !documents) return null;
+    return documents.find((d) => d.id === scopeDocId) ?? null;
+  }, [scopeDocId, documents]);
+
+  const hasAny = (documents?.length ?? 0) > 0;
+  const disabled =
+    !activeConvId && !scopeSearchAll && !selectedDoc && !scopeDocId;
+
+  // Scope chosen by the UI (URL or active conv)
+  const selectDocument = useCallback(
+    (id: string) => {
+      const next = new URLSearchParams(params);
+      next.delete("all");
+      next.delete("conv");
+      next.set("doc", id);
+      setParams(next, { replace: true });
+      setDrawerOpen(false);
+    },
+    [params, setParams]
+  );
+
+  const toggleSearchAll = useCallback(() => {
+    const next = new URLSearchParams(params);
+    next.delete("conv");
+    if (scopeSearchAll && !activeConvId) {
+      next.delete("all");
+    } else {
+      next.set("all", "1");
+      next.delete("doc");
+    }
+    setParams(next, { replace: true });
+    setDrawerOpen(false);
+  }, [params, scopeSearchAll, activeConvId, setParams]);
+
+  const selectConversation = useCallback(
+    (conv: Conversation) => {
+      const next = new URLSearchParams(params);
+      next.delete("doc");
+      next.delete("all");
+      next.set("conv", conv.id);
+      setParams(next, { replace: true });
+      setDrawerOpen(false);
+    },
+    [params, setParams]
+  );
+
+  const newChatInCurrentScope = useCallback(() => {
+    const next = new URLSearchParams(params);
+    next.delete("conv");
+    if (scopeSearchAll) {
+      next.set("all", "1");
+      next.delete("doc");
+    } else if (scopeDocId) {
+      next.set("doc", scopeDocId);
+      next.delete("all");
+    }
+    setParams(next, { replace: true });
+  }, [params, scopeDocId, scopeSearchAll, setParams]);
+
+  const handleSubmit = useCallback(
+    async (q: string, options?: { mode?: "new" | "edit" }) => {
+      const question = q.trim();
+      if (!question) return;
+
+      if (activeConvId) {
+        askQuestion(question, options?.mode ? { mode: options.mode } : undefined);
+        return;
+      }
+
+      // No active conv yet → create one, then ask.
+      if (!scopeSearchAll && !scopeDocId) {
+        toast.error(
+          "Pick a scope first",
+          "Choose a document or toggle Search all."
+        );
+        return;
+      }
+
+      try {
+        const conv = await createConvMut.mutateAsync({
+          doc_id: scopeSearchAll ? null : scopeDocId,
+          search_all: scopeSearchAll,
+        });
+        setPendingQuestion(question);
+        const next = new URLSearchParams(params);
+        next.delete("doc");
+        next.delete("all");
+        next.set("conv", conv.id);
+        setParams(next, { replace: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not start chat";
+        toast.error("Chat failed", msg);
+      }
+    },
+    [
+      activeConvId,
+      askQuestion,
+      createConvMut,
+      params,
+      scopeDocId,
+      scopeSearchAll,
+      setParams,
+      toast,
+    ]
+  );
+
+  // Fire the queued question once the new conversation is live + hydrated.
+  useEffect(() => {
+    if (pendingQuestion && activeConvId && activeConv?.id === activeConvId) {
+      const q = pendingQuestion;
+      setPendingQuestion(null);
+      askQuestion(q);
+    }
+  }, [pendingQuestion, activeConvId, activeConv, askQuestion]);
+
+  const handleUploaded = useCallback(
+    (newDocId: string) => selectDocument(newDocId),
+    [selectDocument]
+  );
+
+  const handleDocDeleted = useCallback(
+    (deletedId: string) => {
+      if (scopeDocId !== deletedId && activeConv?.doc_id !== deletedId) return;
+      const next = new URLSearchParams(params);
+      next.delete("doc");
+      next.delete("conv");
+      setParams(next, { replace: true });
+    },
+    [scopeDocId, activeConv?.doc_id, params, setParams]
+  );
+
+  const onRenameConversation = useCallback(
+    (convId: string, title: string) => {
+      renameConvMut.mutate(
+        { convId, title },
+        {
+          onError: (err) => {
+            const msg = err instanceof Error ? err.message : "Rename failed";
+            toast.error("Rename failed", msg);
+          },
+        }
+      );
+    },
+    [renameConvMut, toast]
+  );
+
+  const onDeleteActiveConversation = useCallback(() => {
+    if (!activeConvId) return;
+    const conv = conversations.find((c) => c.id === activeConvId) ?? null;
+    if (conv) setConfirmDelete(conv);
+  }, [activeConvId, conversations]);
+
+  const performDelete = useCallback(
+    (conv: Conversation) => {
+      deleteConvMut.mutate(conv.id, {
+        onSuccess: () => {
+          toast.success("Conversation deleted", conv.title);
+          if (activeConvId === conv.id) {
+            const next = new URLSearchParams(params);
+            next.delete("conv");
+            // Preserve scope so the user keeps context.
+            if (conv.search_all) next.set("all", "1");
+            else if (conv.doc_id) next.set("doc", conv.doc_id);
+            setParams(next, { replace: true });
+          }
+        },
+        onError: (err) => {
+          const msg = err instanceof Error ? err.message : "Delete failed";
+          toast.error("Delete failed", msg);
+        },
+        onSettled: () => setConfirmDelete(null),
+      });
+    },
+    [activeConvId, deleteConvMut, params, setParams, toast]
+  );
+
+  const hotkeys = useMemo(
+    () => [
+      {
+        key: "k",
+        meta: true,
+        handler: (e: KeyboardEvent) => {
+          e.preventDefault();
+          chatHandleRef.current?.focus();
+        },
+      },
+      {
+        key: "/",
+        meta: true,
+        handler: (e: KeyboardEvent) => {
+          if (!hasAny) return;
+          e.preventDefault();
+          toggleSearchAll();
+        },
+      },
+    ],
+    [hasAny, toggleSearchAll]
+  );
+  useHotkeys(hotkeys);
+
+  // Close the mobile drawer on Esc
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
+
+  const title = activeConv
+    ? activeConv.title
+    : scopeSearchAll
+      ? "Search all documents"
+      : selectedDoc?.filename ?? "No document selected";
+  const subtitle = activeConv
+    ? activeConv.search_all
+      ? `Search all · ${activeConv.message_count} messages`
+      : `${activeConv.doc_filename ?? "Document"} · ${activeConv.message_count} messages`
+    : scopeSearchAll
+      ? `Cross-document · ${documents?.length ?? 0} indexed`
+      : selectedDoc
+        ? `${selectedDoc.chunks} chunks indexed`
+        : hasAny
+          ? "Select a document or enable Search all"
+          : "Upload a PDF to begin";
+  const placeholder = disabled
+    ? hasAny
+      ? "Select a document first"
+      : "Upload a PDF first"
+    : scopeSearchAll
+      ? "Ask across all your documents…"
+      : "Ask a question about this document…";
+
+  const headerRight = (
+    <div className="flex items-center gap-2">
+      {(scopeDocId || scopeSearchAll) && (
+        <button
+          type="button"
+          onClick={newChatInCurrentScope}
+          className="btn-ghost inline-flex items-center gap-1.5"
+          title="New chat"
+        >
+          <Plus size={12} strokeWidth={1.5} />
+          <span>New chat</span>
+        </button>
+      )}
+      {activeConvId && (
+        <button
+          type="button"
+          onClick={onDeleteActiveConversation}
+          className="btn-ghost inline-flex items-center gap-1.5"
+          title="Delete this chat"
+        >
+          <Trash2 size={12} strokeWidth={1.5} />
+          <span>Delete</span>
+        </button>
+      )}
+    </div>
+  );
+
+  const sidebar = (
+    <>
+      <div className="flex items-center justify-between px-5 py-5 border-b border-[var(--color-border)]">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="size-2 bg-ink shrink-0" aria-hidden />
+          <div className="min-w-0">
+            <p className="font-mono text-[10px] uppercase tracking-widest">
+              AI.Document.Search
+            </p>
+            <p
+              className="font-serif text-xs text-[var(--color-ink-muted)] truncate mt-0.5"
+              title={user?.email}
+            >
+              {user?.email ?? "Signed in"}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={
+              theme === "dark" ? "Switch to light theme" : "Switch to dark theme"
+            }
+            title={theme === "dark" ? "Light" : "Dark"}
+            className="p-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+          >
+            {theme === "dark" ? (
+              <Sun size={15} strokeWidth={1.5} />
+            ) : (
+              <Moon size={15} strokeWidth={1.5} />
+            )}
+          </button>
+          <Link
+            to="/settings"
+            aria-label="Settings"
+            title="Settings"
+            className="p-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+          >
+            <Settings size={15} strokeWidth={1.5} />
+          </Link>
+          <button
+            onClick={logout}
+            aria-label="Sign out"
+            title="Sign out"
+            className="p-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+          >
+            <LogOut size={15} strokeWidth={1.5} />
+          </button>
+        </div>
+      </div>
+
+      <div className="p-5 border-b border-[var(--color-border)]">
+        <p className="font-mono text-[10px] uppercase tracking-widest text-[var(--color-ink-muted)] mb-3">
+          01 · Upload
+        </p>
+        <FileUpload onUploaded={handleUploaded} />
+      </div>
+
+      <div className="p-5 border-b border-[var(--color-border)]">
+        <p className="font-mono text-[10px] uppercase tracking-widest text-[var(--color-ink-muted)] mb-3">
+          02 · My vault
+        </p>
+        <DocumentList
+          selectedDocId={scopeDocId}
+          searchAll={scopeSearchAll}
+          onSelect={selectDocument}
+          onSearchAll={toggleSearchAll}
+          onDeleted={handleDocDeleted}
+        />
+      </div>
+
+      <div className="flex-1 min-h-0 border-b border-[var(--color-border)]">
+        <ConversationList
+          conversations={conversations}
+          activeId={activeConvId}
+          isLoading={convsLoading}
+          onSelect={selectConversation}
+          onNewChat={newChatInCurrentScope}
+          onRename={onRenameConversation}
+          onDelete={(conv) => setConfirmDelete(conv)}
+        />
+      </div>
+
+      <div className="px-5 py-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="font-mono text-[9px] uppercase tracking-[0.22em] text-[var(--color-ink-muted)]">
+            {stats
+              ? `${stats.documents} ${stats.documents === 1 ? "doc" : "docs"} · ${formatBytes(stats.bytes)}`
+              : "Private vault · Citations on every answer"}
+          </p>
+          {stats && (
+            <p className="font-mono text-[9px] uppercase tracking-[0.22em] text-[var(--color-ink-muted)]">
+              {stats.chunks.toLocaleString()} chunks
+            </p>
+          )}
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <div className="h-screen w-screen bg-[var(--color-bg)] flex">
+      {/* Desktop sidebar */}
+      <aside className="hidden md:flex flex-col w-[340px] shrink-0 border-r border-[var(--color-border)] bg-[var(--color-bg)] overflow-hidden">
+        {sidebar}
+      </aside>
+
+      {/* Mobile drawer */}
+      <AnimatePresence>
+        {drawerOpen && (
+          <>
+            <motion.div
+              key="drawer-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15 }}
+              className="md:hidden fixed inset-0 z-40 bg-black/50"
+              onClick={() => setDrawerOpen(false)}
+              aria-hidden
+            />
+            <motion.aside
+              key="drawer"
+              initial={{ x: "-100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "-100%" }}
+              transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
+              className="md:hidden fixed inset-y-0 left-0 z-50 w-[85vw] max-w-[360px] flex flex-col border-r border-[var(--color-border)] bg-[var(--color-bg)] shadow-[8px_0_32px_rgba(0,0,0,0.25)]"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Navigation"
+            >
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close navigation"
+                className="absolute top-3 right-3 p-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+              >
+                <X size={16} strokeWidth={1.5} />
+              </button>
+              {sidebar}
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+
+      <main className="flex-1 min-w-0">
+        <ChatWindow
+          title={title}
+          subtitle={subtitle}
+          messages={messages}
+          isStreaming={isStreaming}
+          disabled={disabled || createConvMut.isPending}
+          placeholder={placeholder}
+          searchAll={scopeSearchAll}
+          onSubmit={handleSubmit}
+          onStop={stop}
+          onRegenerate={activeConvId ? regenerate : undefined}
+          headerRight={headerRight}
+          handleRef={chatHandleRef}
+          leftSlot={
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open navigation"
+              className="md:hidden p-1.5 -ml-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+            >
+              <Menu size={18} strokeWidth={1.5} />
+            </button>
+          }
+        />
+      </main>
+
+      <ConfirmDialog
+        open={!!confirmDelete}
+        title="Delete conversation"
+        description={
+          confirmDelete
+            ? `Delete "${confirmDelete.title}"? This cannot be undone.`
+            : ""
+        }
+        confirmLabel="Delete"
+        isConfirming={deleteConvMut.isPending}
+        onConfirm={() => confirmDelete && performDelete(confirmDelete)}
+        onCancel={() => setConfirmDelete(null)}
+      />
+    </div>
+  );
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}

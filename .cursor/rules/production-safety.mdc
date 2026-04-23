@@ -1,0 +1,11 @@
+---
+alwaysApply: true
+---
+---
+description: Critical for ensuring the Agent provides complete, working code.
+globs: **/*
+
+# Zero Placeholder Policy
+- NEVER use comments like "// TODO", "// rest of code here", or "// implementation goes here".
+- If you don't have enough context to finish a function, USE the terminal to search the codebase or ASK me for the specific file.
+- Every component must be fully functional and ready to be viewed in the browser immediately.

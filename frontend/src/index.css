@@ -1,0 +1,164 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #ffffff;
+  --color-bg-subtle: #f6f8fb;
+  --color-surface: #ffffff;
+  --color-border: #dbe0ec;
+  --color-border-soft: #eceff6;
+  --color-ink: #000000;
+  --color-ink-muted: #6c6c6c;
+  --color-ink-inverse: #ffffff;
+  --color-accent: #2683eb;
+  --color-highlight: #fff546;
+  --color-danger: #d64545;
+
+  --font-sans: "Radio Canada Big", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", Roboto, sans-serif;
+  --font-serif: "Source Serif Pro", Georgia, "Times New Roman", serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, "SFMono-Regular",
+    Menlo, monospace;
+}
+
+/* Dark theme — editorial-brutalist inverted. Applied when <html> carries
+   `.dark`. The early-boot script in index.html sets this before paint. */
+html.dark {
+  --color-bg: #0b0b0d;
+  --color-bg-subtle: #141418;
+  --color-surface: #18181c;
+  --color-border: #2a2a32;
+  --color-border-soft: #1d1d22;
+  --color-ink: #f1f1f2;
+  --color-ink-muted: #8a8a92;
+  --color-ink-inverse: #0b0b0d;
+  --color-accent: #4a9eff;
+  --color-highlight: #4a9eff;
+  --color-danger: #ef6464;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-feature-settings: "ss01", "cv11";
+}
+
+*::selection {
+  background: var(--color-highlight);
+  color: var(--color-ink);
+}
+
+/* Editorial-brutalist card: off-white, thin hairline border, subtle radius */
+.card {
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+}
+
+/* Brutal button: ink on bg, inverse-ink text, inverse-ink bullet */
+.btn-primary {
+  background: var(--color-ink);
+  color: var(--color-ink-inverse);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  padding: 12px 18px;
+  border-radius: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  transition: opacity 0.15s ease;
+}
+.btn-primary:hover {
+  opacity: 0.88;
+}
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn-primary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: var(--color-ink-inverse);
+  display: inline-block;
+}
+
+.btn-ghost {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink-muted);
+  transition: color 0.15s ease;
+}
+.btn-ghost:hover {
+  color: var(--color-ink);
+}
+
+.font-serif {
+  font-family: var(--font-serif);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+/* Theme-aware color shortcuts. Use these instead of bg-white/bg-black/text-white/text-black
+   so components automatically invert under html.dark. */
+.bg-surface { background-color: var(--color-bg); }
+.bg-ink { background-color: var(--color-ink); }
+.text-ink { color: var(--color-ink); }
+.text-inverse { color: var(--color-ink-inverse); }
+.text-inverse-60 { color: color-mix(in srgb, var(--color-ink-inverse) 60%, transparent); }
+.text-inverse-70 { color: color-mix(in srgb, var(--color-ink-inverse) 70%, transparent); }
+.text-inverse-80 { color: color-mix(in srgb, var(--color-ink-inverse) 80%, transparent); }
+.border-ink { border-color: var(--color-ink); }
+.hover\:border-ink:hover { border-color: var(--color-ink); }
+.hover\:text-ink:hover { color: var(--color-ink); }
+.hover\:text-inverse:hover { color: var(--color-ink-inverse); }
+.focus\:border-ink:focus { border-color: var(--color-ink); }
+.focus-within\:border-ink:focus-within { border-color: var(--color-ink); }
+
+/* Thin custom scrollbar */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 999px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--color-ink) 25%, transparent);
+}
+
+@keyframes caret-blink {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  51%,
+  100% {
+    opacity: 0;
+  }
+}
+.typing-caret::after {
+  content: "▍";
+  margin-left: 2px;
+  color: var(--color-accent);
+  animation: caret-blink 1s steps(1) infinite;
+}
+
+/* Subtle grid background for hero-ish empty states */
+.grid-bg {
+  background-image:
+    linear-gradient(to right, var(--color-border-soft) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--color-border-soft) 1px, transparent 1px);
+  background-size: 40px 40px;
+}

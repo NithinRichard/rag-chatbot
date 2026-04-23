@@ -1,0 +1,10 @@
+---
+alwaysApply: true
+---
+
+# Elite UI & Motion Standards
+- **Transitions:** Use `framer-motion` for layout shifts (`layoutId`) and page transitions.
+- **Micro-interactions:** Buttons should have `whileHover={{ scale: 0.98 }}` and `whileTap={{ scale: 0.95 }}`.
+- **Glassmorphism:** Prefer `backdrop-blur-md` with `bg-white/10` and `border-white/20`. 
+- **Icons:** Use `lucide-react` exclusively. Ensure consistent stroke widths (usually `1.5px`).
+- **Loading:** Use Skeleton loaders from Shadcn for any async data fetching. No "Loading..." text.

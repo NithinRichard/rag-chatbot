@@ -1,0 +1,11 @@
+---
+alwaysApply: true
+---
+
+# Agent Execution Protocol
+1. **Research:** Use `grep` or `@Codebase` to find if a similar pattern exists.
+2. **Plan:** Write a `<PLANNING>` block. List the files you will touch.
+3. **Build:** Implement changes.
+4. **Verify:** Run `npm run build` or `npx tsc` in the terminal. 
+5. **Self-Correction:** If the build fails, read the error, fix it, and re-run until it passes. 
+- Do not ask for permission between steps 3 and 5 unless there is a major architectural conflict.

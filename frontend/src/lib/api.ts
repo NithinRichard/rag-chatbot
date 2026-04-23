@@ -1,0 +1,394 @@
+export const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
+
+export interface User {
+  id: string;
+  email: string;
+  is_active: boolean;
+  is_superuser: boolean;
+  is_verified: boolean;
+}
+
+export interface UploadResponse {
+  doc_id: string;
+  filename: string;
+  chunks: number;
+}
+
+export interface DocumentOut {
+  id: string;
+  filename: string;
+  chunks: number;
+  created_at: string;
+}
+
+export interface ChatSource {
+  page: number | null;
+  source: string | null;
+  doc_id: string | null;
+}
+
+export type ChatMode = "new" | "regenerate" | "edit";
+
+export interface ChatRequestBody {
+  question?: string;
+  conversation_id: string;
+  mode?: ChatMode;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  doc_id: string | null;
+  doc_filename: string | null;
+  search_all: boolean;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredMessage {
+  id: string;
+  role: "user" | "ai";
+  content: string;
+  sources: ChatSource[] | null;
+  token_count: number | null;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+export interface ConversationDetail extends Conversation {
+  messages: StoredMessage[];
+}
+
+export interface StreamHandlers {
+  onSources?: (sources: ChatSource[]) => void;
+  onToken?: (token: string) => void;
+  onTitle?: (title: string) => void;
+  onError?: (message: string) => void;
+  onDone?: () => void;
+  signal?: AbortSignal;
+}
+
+function authHeader(token: string): HeadersInit {
+  return { Authorization: `Bearer ${token}` };
+}
+
+async function safeDetail(res: Response): Promise<string> {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === "string") return body.detail;
+    if (Array.isArray(body?.detail)) {
+      return body.detail
+        .map((e: { msg?: string; loc?: string[] }) =>
+          e.loc ? `${e.loc.join(".")}: ${e.msg ?? ""}` : e.msg ?? ""
+        )
+        .filter(Boolean)
+        .join("; ");
+    }
+    if (typeof body?.error === "string") return body.error;
+  } catch {
+    // non-JSON body
+  }
+  return "";
+}
+
+async function handle<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `${res.status} ${res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function apiLogin(email: string, password: string): Promise<string> {
+  const body = new URLSearchParams();
+  body.set("username", email);
+  body.set("password", password);
+  const res = await fetch(`${API_BASE}/auth/jwt/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  const data = await handle<{ access_token: string; token_type: string }>(res);
+  return data.access_token;
+}
+
+export async function apiRegister(email: string, password: string): Promise<User> {
+  const res = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  return handle<User>(res);
+}
+
+export async function apiMe(token: string): Promise<User> {
+  const res = await fetch(`${API_BASE}/users/me`, { headers: authHeader(token) });
+  return handle<User>(res);
+}
+
+export async function listDocuments(token: string): Promise<DocumentOut[]> {
+  const res = await fetch(`${API_BASE}/documents`, { headers: authHeader(token) });
+  return handle<DocumentOut[]>(res);
+}
+
+export async function uploadPdf(token: string, file: File): Promise<UploadResponse> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${API_BASE}/upload`, {
+    method: "POST",
+    body: form,
+    headers: authHeader(token),
+  });
+  return handle<UploadResponse>(res);
+}
+
+export async function updateDocument(
+  token: string,
+  docId: string,
+  filename: string
+): Promise<DocumentOut> {
+  const res = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(docId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", ...authHeader(token) },
+      body: JSON.stringify({ filename }),
+    }
+  );
+  return handle<DocumentOut>(res);
+}
+
+export class PdfFetchError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "PdfFetchError";
+    this.status = status;
+  }
+}
+
+export interface StatsOut {
+  documents: number;
+  chunks: number;
+  bytes: number;
+}
+
+export interface ShareOut {
+  id: string;
+}
+
+export interface SharedAnswerPublic {
+  id: string;
+  question: string;
+  answer: string;
+  sources: ChatSource[];
+  created_at: string;
+}
+
+export async function getStats(token: string): Promise<StatsOut> {
+  const res = await fetch(`${API_BASE}/stats`, { headers: authHeader(token) });
+  return handle<StatsOut>(res);
+}
+
+export async function createShare(
+  token: string,
+  body: { question: string; answer: string; sources: ChatSource[] }
+): Promise<ShareOut> {
+  const res = await fetch(`${API_BASE}/share`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify(body),
+  });
+  return handle<ShareOut>(res);
+}
+
+export async function getSharedAnswer(
+  shareId: string
+): Promise<SharedAnswerPublic> {
+  const res = await fetch(`${API_BASE}/shared/${encodeURIComponent(shareId)}`);
+  return handle<SharedAnswerPublic>(res);
+}
+
+export async function listConversations(
+  token: string,
+  opts?: { doc_id?: string | null; search_all?: boolean | null }
+): Promise<Conversation[]> {
+  const params = new URLSearchParams();
+  if (opts?.doc_id) params.set("doc_id", opts.doc_id);
+  if (opts?.search_all === true) params.set("search_all", "true");
+  if (opts?.search_all === false) params.set("search_all", "false");
+  const qs = params.toString();
+  const res = await fetch(
+    `${API_BASE}/conversations${qs ? `?${qs}` : ""}`,
+    { headers: authHeader(token) }
+  );
+  return handle<Conversation[]>(res);
+}
+
+export async function createConversation(
+  token: string,
+  body: { doc_id?: string | null; search_all?: boolean }
+): Promise<Conversation> {
+  const res = await fetch(`${API_BASE}/conversations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({
+      doc_id: body.doc_id ?? null,
+      search_all: body.search_all ?? false,
+    }),
+  });
+  return handle<Conversation>(res);
+}
+
+export async function getConversation(
+  token: string,
+  convId: string
+): Promise<ConversationDetail> {
+  const res = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent(convId)}`,
+    { headers: authHeader(token) }
+  );
+  return handle<ConversationDetail>(res);
+}
+
+export async function renameConversation(
+  token: string,
+  convId: string,
+  title: string
+): Promise<Conversation> {
+  const res = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent(convId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", ...authHeader(token) },
+      body: JSON.stringify({ title }),
+    }
+  );
+  return handle<Conversation>(res);
+}
+
+export async function deleteConversation(
+  token: string,
+  convId: string
+): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent(convId)}`,
+    { method: "DELETE", headers: authHeader(token) }
+  );
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Delete failed (${res.status})`);
+  }
+}
+
+export async function changePassword(
+  token: string,
+  password: string
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/users/me`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({ password }),
+  });
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Password update failed (${res.status})`);
+  }
+}
+
+export async function fetchDocumentPdf(
+  token: string,
+  docId: string
+): Promise<Blob> {
+  const res = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(docId)}/file`,
+    { headers: authHeader(token) }
+  );
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new PdfFetchError(
+      res.status,
+      msg || `Could not fetch PDF (${res.status})`
+    );
+  }
+  return res.blob();
+}
+
+export async function deleteDocument(token: string, docId: string): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(docId)}`,
+    { method: "DELETE", headers: authHeader(token) }
+  );
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Delete failed (${res.status})`);
+  }
+}
+
+export async function streamChat(
+  token: string,
+  body: ChatRequestBody,
+  handlers: StreamHandlers
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify(body),
+    signal: handlers.signal,
+  });
+
+  if (!res.ok || !res.body) {
+    const msg = await safeDetail(res);
+    handlers.onError?.(msg || `Chat failed (${res.status})`);
+    handlers.onDone?.();
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let doneCalled = false;
+  const done = () => {
+    if (!doneCalled) {
+      doneCalled = true;
+      handlers.onDone?.();
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done: streamDone } = await reader.read();
+      if (streamDone) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+
+      for (const frame of frames) {
+        const line = frame.trim();
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]") {
+          done();
+          return;
+        }
+        try {
+          const obj = JSON.parse(payload) as {
+            token?: string;
+            sources?: ChatSource[];
+            title?: string;
+            error?: string;
+          };
+          if (obj.error) handlers.onError?.(obj.error);
+          if (obj.sources) handlers.onSources?.(obj.sources);
+          if (obj.token) handlers.onToken?.(obj.token);
+          if (obj.title) handlers.onTitle?.(obj.title);
+        } catch {
+          // malformed frame — skip
+        }
+      }
+    }
+  } finally {
+    done();
+  }
+}

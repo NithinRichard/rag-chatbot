@@ -1,0 +1,13 @@
+---
+alwaysApply: true
+---
+
+---
+description: Standards for RAG architecture and Python/React streaming
+globs: backend/**/*.py, frontend/**/*.tsx
+---
+# RAG Implementation Rules
+- **Streaming:** Always use `StreamingResponse` with `text/event-stream` for chat.
+- **FAISS:** Ensure the FAISS index is saved to `backend/data/{doc_id}` to persist across container restarts.
+- **Cleanup:** Implement a logic to delete local PDF files after embedding is complete.
+- **Frontend SSE:** Use `EventSource` or `fetch` with readable streams in the `useChat` hook. Do not use standard Axios for streaming.

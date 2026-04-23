@@ -1,0 +1,14 @@
+---
+alwaysApply: true
+---
+---
+description: Technical stack and coding standards
+globs: **/*.{ts,tsx}
+---
+# Tech Stack Standards
+- **Framework:** Next.js 15+ (App Router).
+- **Language:** TypeScript (Strict mode). No `any`. Use `unknown` or interfaces.
+- **Database:**  Always use Server Actions for mutations.
+- **Styling:** Tailwind CSS (Mobile-first). No CSS modules.
+- **Components:** Shadcn/UI (Radix) primitives. Use `lucide-react` for icons.
+- **State:** Prefer URL state (use `nuqs`) or React Server Components over global stores.

@@ -1,0 +1,7 @@
+---
+alwaysApply: true
+---
+# State Management Rules
+- **Server State:** Use `@TanStack Query` (React Query) for fetching and caching. No manual `useEffect` fetching.
+- **URL as State:** Use `nuqs` or native `searchParams` for filters, tabs, and pagination to keep the UI bookmarkable.
+- **Local State:** Use `useState` only for simple UI toggles.

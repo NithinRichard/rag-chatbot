@@ -1,0 +1,8 @@
+---
+alwaysApply: true
+---
+# Database & Data Access
+- **Separation of Concerns:** Never call the database/ORM directly inside a React Server Component. 
+- **Pattern:** Use a `services/` or `lib/db/` directory. UI calls Actions -> Actions call Services -> Services call DB.
+- **Type Safety:** Use Zod for schema validation on every single incoming request or database query.
+- **Transactions:** For operations affecting multiple tables, always use database transactions to ensure atomicity.

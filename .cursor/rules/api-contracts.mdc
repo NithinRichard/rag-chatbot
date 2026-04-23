@@ -1,0 +1,7 @@
+---
+alwaysApply: true
+---
+# API & Action Standards
+- **Standardized Response:** Every API/Action must return a consistent `{ success: boolean, data?: T, error?: string }` object.
+- **Error Handling:** Use try/catch blocks in every Action. Log errors server-side, but return user-friendly messages to the client.
+- **Loading States:** Use `useTransition` or `useActionState` (React 19) on the frontend to handle pending states.

@@ -1,0 +1,16 @@
+---
+alwaysApply: true
+---
+
+---
+description: Standards for translating Figma designs to code using the MCP bridge
+globs: **/components/**/*.tsx, **/app/**/*.tsx
+---
+# Figma Translation Protocol
+- **Tokens First:** Before writing a component, use the Figma MCP to read the specific hex codes, border-radii, and spacing values. Do not guess.
+- **Tailwind Mapping:** - Map Figma "Auto Layout" to `flex` or `grid`.
+    - Map Figma "Gap" directly to Tailwind `gap-[]`.
+    - Use arbitrary values `-[...px]` only if the design departs from standard Tailwind scales.
+- **Elite Polish:** - If a Figma layer has a blur effect, apply `backdrop-blur`.
+    - If a Figma layer has a shadow, translate the exact X/Y/Blur values to a custom `drop-shadow` or `box-shadow`.
+- **Naming:** Use the layer names from Figma as the component names or internal variable names for consistency.

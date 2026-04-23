@@ -1,0 +1,12 @@
+---
+alwaysApply: true
+---
+
+---
+description: Instructions for the Agent to use the terminal for self-correction.
+globs: **/*
+---
+# Self-Correction Protocol
+- After writing a component, run `npx tsc --noEmit` to check for type errors.
+- If a build error occurs, read the terminal output, identify the fix, and apply it without asking for permission.
+- Use `git status` to ensure you aren't accidentally modifying files outside the current task.

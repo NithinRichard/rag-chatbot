@@ -1,0 +1,17 @@
+---
+alwaysApply: true
+---
+---
+description: Elite UI/UX Design Principles
+globs: **/components/**, **/app/**
+---
+# Design Requirements
+- Follow a "High-End" aesthetic: subtle borders, slight glassmorphism, and intentional whitespace.
+- Use `framer-motion` for meaningful transitions (layout transitions, hover states).
+- Accessibility is non-negotiable (proper ARIA labels).
+- Avoid generic "Admin Dashboard" looks; aim for "Apple-level" refinement.
+
+# Tailwind v4 Standards
+- **No Config:** Remember Tailwind 4 uses CSS variables for theme configuration; avoid looking for `tailwind.config.js`.
+- **Custom CSS:** Put complex animations in a global `.css` file using `@theme` and `@utility` directives.
+- **Color Palettes:** Use `zinc` or `slate` for neutrals. Avoid high-saturation colors unless they are primary accents.

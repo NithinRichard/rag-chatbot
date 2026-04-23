@@ -1,0 +1,12 @@
+---
+alwaysApply: true
+---
+
+---
+description: Ensures clean architecture between Figma, Drizzle, and the UI.
+globs: **/*.ts, **/*.tsx
+---
+# Architecture Protocol
+1. **Define Types:** Always define the Zod schema or TypeScript interface before writing the implementation.
+2. **Drizzle Sync:** When adding a feature, check `src/db/schema.ts` first. If the table doesn't exist, propose the schema change before writing the UI.
+3. **Figma Mapping:** Map Figma "Auto Layout" properties directly to Tailwind Flex/Grid. If Figma uses a variable for color, look for the equivalent CSS variable in our Tailwind v4 theme.
