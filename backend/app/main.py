@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse
 from .auth import auth_backend, fastapi_users
 from .migrations import run_migrations
 from .models_db import (  # noqa: F401  (ensure mappers registered)
+    ApiKey,
+    Brief,
     ChatMessage,
     Conversation,
     Document,
@@ -19,6 +21,8 @@ from .models_db import (  # noqa: F401  (ensure mappers registered)
     User,
 )
 from .routes import router as api_router
+from .routes_api_keys import router as api_keys_router
+from .routes_admin import router as admin_router
 from .schemas import UserCreate, UserRead, UserUpdate
 
 load_dotenv()
@@ -78,6 +82,8 @@ app.include_router(
     tags=["users"],
 )
 app.include_router(api_router)
+app.include_router(api_keys_router)
+app.include_router(admin_router)
 
 
 @app.get("/api/health")

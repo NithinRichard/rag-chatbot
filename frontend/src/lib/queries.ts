@@ -1,15 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  createApiKey,
   createConversation,
   deleteConversation,
   deleteDocument,
   getConversation,
   getStats,
+  listApiKeys,
   listConversations,
   listDocuments,
   renameConversation,
+  revokeApiKey,
   updateDocument,
   uploadPdf,
+  type ApiKeyCreateResponse,
+  type ApiKeyListItem,
   type Conversation,
   type ConversationDetail,
   type DocumentOut,
@@ -21,6 +26,7 @@ import { useAuth } from "./auth";
 const DOCS_KEY = ["documents"] as const;
 const STATS_KEY = ["stats"] as const;
 const CONVS_KEY = ["conversations"] as const;
+const API_KEYS_KEY = ["api-keys"] as const;
 const convKey = (id: string) => ["conversation", id] as const;
 
 export function useDocuments() {
@@ -167,6 +173,38 @@ export function useStats() {
     queryFn: () => getStats(token!),
     enabled: !!token,
     staleTime: 15_000,
+  });
+}
+
+export function useApiKeys() {
+  const { token } = useAuth();
+  return useQuery<ApiKeyListItem[]>({
+    queryKey: API_KEYS_KEY,
+    queryFn: () => listApiKeys(token!),
+    enabled: !!token,
+    staleTime: 5_000,
+  });
+}
+
+export function useCreateApiKeyMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<ApiKeyCreateResponse, Error, { name: string }>({
+    mutationFn: ({ name }) => createApiKey(token!, name),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: API_KEYS_KEY });
+    },
+  });
+}
+
+export function useRevokeApiKeyMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<void, Error, { keyId: string }>({
+    mutationFn: ({ keyId }) => revokeApiKey(token!, keyId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: API_KEYS_KEY });
+    },
   });
 }
 

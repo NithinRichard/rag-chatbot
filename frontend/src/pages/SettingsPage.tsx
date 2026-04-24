@@ -1,8 +1,13 @@
 import { useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
-import { ArrowLeft, Loader2, LogOut, Moon, Sun } from "lucide-react";
+import { ArrowLeft, Copy, Loader2, LogOut, Moon, Sun, Trash2 } from "lucide-react";
 import { useAuth } from "../lib/auth";
-import { useStats } from "../lib/queries";
+import {
+  useApiKeys,
+  useCreateApiKeyMutation,
+  useRevokeApiKeyMutation,
+  useStats,
+} from "../lib/queries";
 import { useTheme } from "../hooks/useTheme";
 import { changePassword } from "../lib/api";
 import { useToast } from "../lib/toast";
@@ -11,10 +16,15 @@ export function SettingsPage() {
   const { token, user, logout } = useAuth();
   const navigate = useNavigate();
   const { data: stats } = useStats();
+  const { data: apiKeys = [] } = useApiKeys();
   const { theme, toggle: toggleTheme } = useTheme();
   const toast = useToast();
   const [next, setNext] = useState("");
+  const [apiKeyName, setApiKeyName] = useState("");
+  const [newApiKey, setNewApiKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const createApiKeyMut = useCreateApiKeyMutation();
+  const revokeApiKeyMut = useRevokeApiKeyMutation();
 
   if (!token) return <Navigate to="/login" replace />;
 
@@ -35,6 +45,45 @@ export function SettingsPage() {
       toast.error("Update failed", msg);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const onCreateApiKey = async (e: FormEvent) => {
+    e.preventDefault();
+    if (createApiKeyMut.isPending) return;
+    const name = apiKeyName.trim();
+    if (!name) {
+      toast.error("Name required", "Give your API key a descriptive label.");
+      return;
+    }
+    try {
+      const result = await createApiKeyMut.mutateAsync({ name });
+      setApiKeyName("");
+      setNewApiKey(result.key);
+      toast.success("API key created", "Copy it now. You won't see it again.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not create key";
+      toast.error("Create failed", msg);
+    }
+  };
+
+  const onRevokeApiKey = async (keyId: string) => {
+    if (revokeApiKeyMut.isPending) return;
+    try {
+      await revokeApiKeyMut.mutateAsync({ keyId });
+      toast.success("API key revoked", "The key can no longer be used.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not revoke key";
+      toast.error("Revoke failed", msg);
+    }
+  };
+
+  const copyToClipboard = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast.success("Copied", `${label} copied to clipboard.`);
+    } catch {
+      toast.error("Copy failed", "Your browser blocked clipboard access.");
     }
   };
 
@@ -112,7 +161,118 @@ export function SettingsPage() {
         </Section>
 
         <Section
-          eyebrow="03 · Password"
+          eyebrow="03 · API access"
+          title="API keys"
+          description="Create and revoke keys for server-to-server access."
+        >
+          <form onSubmit={onCreateApiKey} className="flex flex-col gap-4 max-w-xl">
+            <label className="block">
+              <span className="font-mono text-[10px] tracking-widest uppercase text-[var(--color-ink-muted)]">
+                Key name
+              </span>
+              <input
+                type="text"
+                value={apiKeyName}
+                onChange={(e) => setApiKeyName(e.target.value)}
+                placeholder="Backend integration"
+                maxLength={100}
+                className="mt-2 w-full bg-transparent border-0 border-b border-[var(--color-border)] pb-2 text-base outline-none focus:border-ink transition-colors text-ink"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={createApiKeyMut.isPending || !apiKeyName.trim()}
+              className="btn-primary self-start"
+              style={{ padding: "10px 16px" }}
+            >
+              {createApiKeyMut.isPending ? (
+                <>
+                  <Loader2 size={12} strokeWidth={1.5} className="animate-spin" />
+                  <span>Creating…</span>
+                </>
+              ) : (
+                <>
+                  <span>Create API key</span>
+                  <span aria-hidden>→</span>
+                </>
+              )}
+            </button>
+          </form>
+
+          {newApiKey && (
+            <div
+              className="mt-4 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-4"
+              style={{ borderRadius: 8 }}
+            >
+              <p className="font-mono text-[10px] uppercase tracking-widest text-[var(--color-ink-muted)]">
+                New key (shown once)
+              </p>
+              <div className="mt-2 flex items-start justify-between gap-3">
+                <code className="text-xs break-all">{newApiKey}</code>
+                <button
+                  type="button"
+                  onClick={() => void copyToClipboard(newApiKey, "API key")}
+                  className="btn-ghost inline-flex items-center gap-1.5"
+                >
+                  <Copy size={12} strokeWidth={1.5} />
+                  <span>Copy</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-5 flex flex-col gap-2">
+            {apiKeys.length === 0 ? (
+              <p className="font-serif text-sm text-[var(--color-ink-muted)]">
+                No API keys yet.
+              </p>
+            ) : (
+              apiKeys.map((k) => (
+                <div
+                  key={k.id}
+                  className="border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-4 flex items-center justify-between gap-3"
+                  style={{ borderRadius: 8 }}
+                >
+                  <div className="min-w-0">
+                    <p className="font-serif text-sm truncate">{k.name}</p>
+                    <p className="font-mono text-[10px] uppercase tracking-widest text-[var(--color-ink-muted)] mt-1">
+                      {k.key_prefix}... · {k.is_active ? "active" : "revoked"} ·
+                      {" "}last used {formatDateTime(k.last_used_at)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onRevokeApiKey(k.id)}
+                    disabled={revokeApiKeyMut.isPending || !k.is_active}
+                    className="btn-ghost inline-flex items-center gap-1.5"
+                  >
+                    <Trash2 size={12} strokeWidth={1.5} />
+                    <span>Revoke</span>
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div
+            className="mt-5 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-4"
+            style={{ borderRadius: 8 }}
+          >
+            <p className="font-mono text-[10px] uppercase tracking-widest text-[var(--color-ink-muted)]">
+              Quick test
+            </p>
+            <p className="mt-2 font-serif text-xs text-[var(--color-ink-muted)]">
+              Use your key in the <code>X-API-Key</code> header.
+            </p>
+            <pre className="mt-3 overflow-x-auto text-xs leading-relaxed">
+{`curl -X GET "http://localhost:8000/api/documents" \\
+  -H "X-API-Key: sk_live_your_key_here"`}
+            </pre>
+          </div>
+        </Section>
+
+        <Section
+          eyebrow="04 · Password"
           title="Change password"
           description="You'll remain signed in on this device after updating."
         >
@@ -237,4 +397,11 @@ function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDateTime(value: string | null): string {
+  if (!value) return "never";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "never";
+  return date.toLocaleString();
 }

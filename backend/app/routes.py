@@ -10,11 +10,23 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, Up
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from .auth import current_active_user
+from .auth import current_active_user, get_current_user_or_api_key
 from .db import AsyncSessionLocal, get_async_session
-from .models_db import ChatMessage, Conversation, Document, SharedAnswer, User
+from .models_db import Brief, ChatMessage, Conversation, Document, SharedAnswer, User
+from .quotas import (
+    check_request_quota,
+    check_upload_quota,
+    decrement_document_count,
+    increment_document_count,
+    increment_request_count,
+    increment_storage,
+)
 from .schemas import (
+    BriefGenerateRequest,
+    BriefOut,
+    BriefPublic,
     ChatRequest,
     ConversationCreate,
     ConversationDetail,
@@ -26,6 +38,7 @@ from .schemas import (
     ShareCreate,
     ShareOut,
     SharedAnswerPublic,
+    SourceRef,
     StatsOut,
     UploadResponse,
 )
@@ -34,6 +47,7 @@ from .services import (
     EmptyPDFError,
     delete_index,
     generate_conversation_title,
+    generate_executive_brief,
     pdf_path,
     process_pdf,
     sse_encode,
@@ -49,7 +63,7 @@ MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB
 
 @router.get("/documents", response_model=list[DocumentOut])
 async def list_documents(
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[DocumentOut]:
     stmt = (
@@ -64,7 +78,7 @@ async def list_documents(
 @router.post("/upload", response_model=UploadResponse)
 async def upload(
     file: UploadFile = File(...),
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> UploadResponse:
     if not file.filename or not file.filename.lower().endswith(".pdf"):
@@ -75,6 +89,8 @@ async def upload(
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     if len(content) > MAX_PDF_BYTES:
         raise HTTPException(status_code=413, detail="PDF exceeds 25 MB limit.")
+
+    await check_upload_quota(user)
 
     tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
     try:
@@ -97,6 +113,10 @@ async def upload(
             chunks=chunks,
         )
         session.add(document)
+
+        increment_storage(user, len(content))
+        increment_document_count(user)
+
         await session.commit()
 
         return UploadResponse(doc_id=doc_id, filename=file.filename, chunks=chunks)
@@ -112,7 +132,7 @@ async def upload(
 @router.get("/documents/{doc_id}/file")
 async def get_document_file(
     doc_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> FileResponse:
     stmt = select(Document).where(
@@ -192,7 +212,7 @@ async def delete_document(
 
 @router.get("/stats", response_model=StatsOut)
 async def stats(
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> StatsOut:
     totals = (
@@ -272,7 +292,7 @@ async def _serialize_conv(
 async def list_conversations(
     doc_id: str | None = Query(default=None),
     search_all: bool | None = Query(default=None),
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[ConversationOut]:
     stmt = select(Conversation).where(Conversation.user_id == user.id)
@@ -288,7 +308,7 @@ async def list_conversations(
 @router.post("/conversations", response_model=ConversationOut, status_code=201)
 async def create_conversation(
     payload: ConversationCreate,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationOut:
     if payload.doc_id:
@@ -321,7 +341,7 @@ async def create_conversation(
 )
 async def get_conversation(
     conv_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationDetail:
     conv = await _owned_conversation(conv_id, user, session)
@@ -336,7 +356,7 @@ async def get_conversation(
 async def rename_conversation(
     conv_id: str,
     payload: ConversationUpdate,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationOut:
     conv = await _owned_conversation(conv_id, user, session)
@@ -353,7 +373,7 @@ async def rename_conversation(
 )
 async def delete_conversation(
     conv_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> Response:
     conv = await _owned_conversation(conv_id, user, session)
@@ -397,15 +417,151 @@ async def get_shared(
     return SharedAnswerPublic.model_validate(record)
 
 
+# ---------- Executive briefs ----------
+
+
+async def _conversation_with_messages(
+    conv_id: str, user: User, session: AsyncSession
+) -> Conversation:
+    stmt = (
+        select(Conversation)
+        .where(Conversation.id == conv_id, Conversation.user_id == user.id)
+        .options(selectinload(Conversation.messages))
+    )
+    conv = (await session.execute(stmt)).scalar_one_or_none()
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return conv
+
+
+@router.post(
+    "/briefs/generate",
+    response_model=BriefOut,
+    status_code=201,
+)
+async def create_brief(
+    payload: BriefGenerateRequest,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> BriefOut:
+    """Generate a structured executive brief from chat + RAG on the conv scope."""
+    conv = await _conversation_with_messages(
+        payload.conversation_id, user, session
+    )
+    single_doc_id: str | None = None
+    doc_ids_for_global: list[str] | None = None
+    if conv.doc_id:
+        owned = (
+            await session.execute(
+                select(Document.id).where(
+                    Document.id == conv.doc_id, Document.user_id == user.id
+                )
+            )
+        ).scalar_one_or_none()
+        if owned is None:
+            raise HTTPException(
+                status_code=410,
+                detail="The document for this conversation is gone.",
+            )
+        single_doc_id = owned
+    else:
+        doc_ids_for_global = list(
+            (
+                await session.execute(
+                    select(Document.id).where(Document.user_id == user.id)
+                )
+            ).scalars().all()
+        )
+        if not doc_ids_for_global:
+            raise HTTPException(
+                status_code=400,
+                detail="Upload at least one document to generate a brief.",
+            )
+
+    messages = sorted(
+        conv.messages, key=lambda m: (m.created_at, m.id)
+    )
+    sections, sources = await generate_executive_brief(
+        user.id.hex,
+        list(messages),
+        doc_id=single_doc_id,
+        doc_ids_for_global=doc_ids_for_global,
+    )
+    brief_id = uuid.uuid4().hex
+    out_payload: dict = {
+        **sections.model_dump(),
+        "retrieval_sources": sources,
+    }
+    row = Brief(
+        id=brief_id,
+        user_id=user.id,
+        conversation_id=conv.id,
+        title=sections.title[:300],
+        payload=out_payload,
+    )
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return BriefOut.model_validate(row)
+
+
+@router.get("/briefs/{brief_id}", response_model=BriefOut)
+async def get_brief(
+    brief_id: str,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> BriefOut:
+    stmt = select(Brief).where(
+        Brief.id == brief_id, Brief.user_id == user.id
+    )
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Brief not found.")
+    return BriefOut.model_validate(row)
+
+
+@router.get(
+    "/briefs/share/{brief_id}",
+    response_model=BriefPublic,
+)
+async def get_brief_shared(
+    brief_id: str,
+    session: AsyncSession = Depends(get_async_session),
+) -> BriefPublic:
+    """Public: read-only view for stakeholders (no auth)."""
+    stmt = select(Brief).where(Brief.id == brief_id)
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Brief not found.")
+    raw_sources = (row.payload or {}).get("retrieval_sources") or []
+    sources: list[SourceRef] = []
+    for item in raw_sources:
+        if isinstance(item, dict):
+            try:
+                sources.append(SourceRef.model_validate(item))
+            except Exception:
+                continue
+    return BriefPublic(
+        id=row.id,
+        title=row.title,
+        payload=row.payload,
+        sources=sources,
+        created_at=row.created_at,
+    )
+
+
 # ---------- Chat ----------
 
 
 @router.post("/chat")
 async def chat(
     payload: ChatRequest,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> StreamingResponse:
+    await check_request_quota(user, session)
+    increment_request_count(user)
+    await session.commit()
     conv = await _owned_conversation(payload.conversation_id, user, session)
 
     # Resolve scope from conversation

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import uuid
+from datetime import datetime, timezone
 from typing import AsyncGenerator
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi_users import BaseUserManager, FastAPIUsers, UUIDIDMixin
 from fastapi_users.authentication import (
     AuthenticationBackend,
@@ -13,8 +15,10 @@ from fastapi_users.authentication import (
     JWTStrategy,
 )
 from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
+from sqlalchemy import select
 
-from .models_db import User, get_user_db
+from .db import get_async_session
+from .models_db import ApiKey, User, get_user_db
 
 logger = logging.getLogger(__name__)
 
@@ -60,3 +64,87 @@ auth_backend = AuthenticationBackend(
 fastapi_users = FastAPIUsers[User, uuid.UUID](get_user_manager, [auth_backend])
 
 current_active_user = fastapi_users.current_user(active=True)
+
+
+async def get_api_key(
+    request: Request,
+    session: "AsyncSession" = Depends(get_async_session),
+) -> User:
+    """Authenticate via X-API-Key header. Raises 401 if missing/invalid/revoked."""
+    raw_key = request.headers.get("X-API-Key")
+    if not raw_key:
+        raise HTTPException(status_code=401, detail="Missing X-API-Key header")
+
+    key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+    prefix = raw_key[:12]
+
+    result = await session.execute(
+        select(ApiKey).where(
+            ApiKey.key_prefix == prefix,
+            ApiKey.key_hash == key_hash,
+            ApiKey.is_active == True,
+        )
+    )
+    api_key_row = result.scalar_one_or_none()
+    if api_key_row is None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+
+    api_key_row.last_used_at = datetime.now(timezone.utc)
+    await session.commit()
+
+    user_result = await session.execute(select(User).where(User.id == api_key_row.user_id))
+    user = user_result.scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+    return user
+
+
+def require_superuser(user: User = Depends(current_active_user)) -> User:
+    """Dependency that fails if the current user is not a superuser."""
+    if not user.is_superuser:
+        raise HTTPException(status_code=403, detail="Superuser access required")
+    return user
+
+
+async def get_current_user_or_api_key(
+    request: Request,
+    session: "AsyncSession" = Depends(get_async_session),
+) -> User:
+    """Authenticate via JWT Bearer token OR X-API-Key header. Raises 401 if neither is valid."""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        try:
+            return await current_active_user(request)
+        except HTTPException:
+            pass
+
+    raw_key = request.headers.get("X-API-Key")
+    if raw_key:
+        try:
+            return await get_api_key(request, session)
+        except HTTPException:
+            pass
+
+    raise HTTPException(status_code=401, detail="Not authenticated")
+
+
+async def get_optional_user(
+    request: Request,
+    session: "AsyncSession" = Depends(get_async_session),
+) -> User | None:
+    """Return User via JWT Bearer or X-API-Key header. Returns None if neither is provided (does NOT raise)."""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        try:
+            return await current_active_user(request)
+        except HTTPException:
+            pass
+
+    raw_key = request.headers.get("X-API-Key")
+    if raw_key:
+        try:
+            return await get_api_key(request, session)
+        except HTTPException:
+            pass
+
+    return None

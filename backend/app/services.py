@@ -377,3 +377,176 @@ async def stream_chat_events(
     except Exception as e:
         logger.exception("LLM stream failed")
         yield {"error": f"LLM error: {type(e).__name__}"}
+
+
+# ---------- Executive brief (one-click, any business / document set) ----------
+
+BRIEF_RETRIEVAL_QUERY = (
+    "Summarize key business decisions, financial or operational risks, deadlines, "
+    "commitments, obligations, blockers, stakeholders, and unresolved questions "
+    "relevant to executive or leadership review."
+)
+
+_BRIEF_SYSTEM = """You are a senior business analyst. You produce concise executive briefs \
+for ANY industry (legal, finance, ops, product, sales, etc.).
+Use the DOCUMENT EXCERPTS as the primary source of truth. Use the \
+OPTIONAL CHAT TRANSCRIPT only as extra context; if it conflicts with \
+the documents, trust the documents.
+Return ONLY a single JSON object, no markdown fences, no commentary. \
+Schema (all string arrays may be empty):
+{
+  "title": "short title, max 12 words",
+  "summary": "2-5 sentences executive overview",
+  "key_decisions": ["bullet strings"],
+  "risks_and_blockers": ["bullet strings"],
+  "deadlines_and_action_items": ["bullet strings"],
+  "open_questions": ["bullet strings"],
+  "key_takeaways": ["bullet strings"]
+}
+Be specific. If a section has no grounded content, use []."""
+
+_BRIEF_JSON_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", _BRIEF_SYSTEM),
+        (
+            "human",
+            "DOCUMENT EXCERPTS:\n{context}\n\nOPTIONAL CHAT TRANSCRIPT:\n{dialogue}",
+        ),
+    ]
+)
+
+
+def _format_dialogue_for_brief(messages: list[object], max_chars: int = 12000) -> str:
+    """Last N messages, capped by size (ORM ChatMessage or any object with role/content)."""
+    lines: list[str] = []
+    total = 0
+    # chronological
+    for m in messages[-40:]:
+        role = getattr(m, "role", "") or ""
+        content = (getattr(m, "content", None) or "").strip()
+        if not content:
+            continue
+        label = "User" if role == "user" else "Assistant"
+        block = f"{label}: {content}\n"
+        if total + len(block) > max_chars:
+            lines.append("…[transcript truncated for length]")
+            break
+        lines.append(block)
+        total += len(block)
+    return "\n".join(lines).strip() or "(No chat messages in this thread yet.)"
+
+
+def _as_str_list(val: object) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str) and val.strip():
+        return [val.strip()]
+    return []
+
+
+def _parse_llm_json_object(text: str) -> dict:
+    """Extract a JSON object from model output (tolerates fences / prose)."""
+    t = (text or "").strip()
+    if "```" in t:
+        i = t.find("```")
+        t = t[i + 3 :]
+        if t.lstrip().lower().startswith("json"):
+            nl = t.find("\n")
+            t = t[nl + 1 :] if nl != -1 else t
+        j = t.rfind("```")
+        if j != -1:
+            t = t[:j]
+    s = t.find("{")
+    e = t.rfind("}")
+    if s == -1 or e == -1 or e <= s:
+        raise ValueError("No JSON object in model output")
+    return json.loads(t[s : e + 1])
+
+
+def _sections_from_parsed(data: dict):
+    from .schemas import ExecutiveBriefSections
+
+    return ExecutiveBriefSections(
+        title=(data.get("title") or "Executive brief")[:300],
+        summary=str(data.get("summary") or "")[:4000],
+        key_decisions=_as_str_list(data.get("key_decisions")),
+        risks_and_blockers=_as_str_list(data.get("risks_and_blockers")),
+        deadlines_and_action_items=_as_str_list(
+            data.get("deadlines_and_action_items")
+        ),
+        open_questions=_as_str_list(data.get("open_questions")),
+        key_takeaways=_as_str_list(data.get("key_takeaways")),
+    )
+
+
+async def generate_executive_brief(
+    user_id: str,
+    messages: list[object],
+    doc_id: str | None = None,
+    doc_ids_for_global: list[str] | None = None,
+):
+    """Build retrieval context + optional transcript, return (ExecutiveBriefSections, sources)."""
+    from .schemas import ExecutiveBriefSections
+
+    dialogue = _format_dialogue_for_brief(messages)
+
+    try:
+        if doc_id:
+            retrieved = _retrieve_single(user_id, doc_id, BRIEF_RETRIEVAL_QUERY)
+        else:
+            ids = doc_ids_for_global or []
+            if not ids:
+                return (
+                    ExecutiveBriefSections(
+                        title="Nothing to brief yet",
+                        summary="Upload at least one document to generate an "
+                        "evidence-based executive brief.",
+                    ),
+                    [],
+                )
+            retrieved = _retrieve_global(user_id, ids, BRIEF_RETRIEVAL_QUERY)
+    except DocumentNotFoundError:
+        return (
+            ExecutiveBriefSections(
+                title="Document index missing",
+                summary="Re-upload the document and try again.",
+            ),
+            [],
+        )
+
+    if not retrieved:
+        return (
+            ExecutiveBriefSections(
+                title="Not enough to summarize",
+                summary="No retrievable text matched a leadership-style brief. "
+                "Try adding more content or ask a few questions in chat first.",
+            ),
+            [],
+        )
+
+    context = _format_context(retrieved)
+    sources = _sources_payload(retrieved)
+
+    _require_groq_key()
+    llm = ChatGroq(model=CHAT_MODEL, streaming=False, temperature=0.1)
+    chain = _BRIEF_JSON_PROMPT | llm
+    result = await chain.ainvoke(
+        {
+            "context": context[:24000],
+            "dialogue": dialogue[:8000],
+        }
+    )
+    raw_text = getattr(result, "content", "") or ""
+    try:
+        data = _parse_llm_json_object(raw_text)
+        sections = _sections_from_parsed(data)
+    except Exception as e:
+        logger.warning("Brief JSON parse failed: %s", type(e).__name__)
+        sections = ExecutiveBriefSections(
+            title="Executive brief",
+            summary=raw_text[:2000] if raw_text.strip() else "Could not parse structured brief.",
+        )
+
+    return sections, sources

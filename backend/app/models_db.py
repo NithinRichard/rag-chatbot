@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING, AsyncGenerator
 
 from fastapi import Depends
@@ -11,6 +11,7 @@ from fastapi_users_db_sqlalchemy import (
 )
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -32,11 +33,54 @@ if TYPE_CHECKING:
 class User(SQLAlchemyBaseUserTableUUID, Base):
     __tablename__ = "users"
 
+    request_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    monthly_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    storage_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    document_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    subscription_tier: Mapped[str] = mapped_column(String(20), default="free", nullable=False)
+    quota_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stripe_customer_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    subscription_status: Mapped[str] = mapped_column(String(20), default="inactive", nullable=False)
+    subscription_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     documents: Mapped[list["Document"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
         lazy="selectin",
     )
+    api_keys: Mapped[list["ApiKey"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    key_prefix: Mapped[str] = mapped_column(String(12), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    owner: Mapped[User] = relationship(back_populates="api_keys")
 
 
 class Document(Base):
@@ -140,6 +184,60 @@ class SharedAnswer(Base):
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
     sources: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+class Brief(Base):
+    """One-click executive brief from a conversation + document vault."""
+
+    __tablename__ = "briefs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+class AdminStats(Base):
+    __tablename__ = "admin_stats"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    date: Mapped[date] = mapped_column(date, unique=True, nullable=False)
+    daily_active_users: Mapped[int] = mapped_column(Integer, default=0)
+    total_requests: Mapped[int] = mapped_column(Integer, default=0)
+    total_documents: Mapped[int] = mapped_column(Integer, default=0)
+    total_storage_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class UserActivity(Base):
+    __tablename__ = "user_activities"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    action_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

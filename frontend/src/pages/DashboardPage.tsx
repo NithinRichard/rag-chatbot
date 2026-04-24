@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { LogOut, Menu, Moon, Plus, Settings, Sun, Trash2, X } from "lucide-react";
+import { FileText, LogOut, Menu, Moon, Plus, Settings, Sun, Trash2, X } from "lucide-react";
 import { DocumentList } from "../components/DocumentList";
 import { FileUpload } from "../components/FileUpload";
 import { ChatWindow, type ChatWindowHandle } from "../components/ChatWindow";
@@ -23,10 +23,11 @@ import { useChat } from "../hooks/useChat";
 import { useHotkeys } from "../hooks/useHotkeys";
 import { useTheme } from "../hooks/useTheme";
 import { useToast } from "../lib/toast";
-import type { Conversation } from "../lib/api";
+import { generateExecutiveBrief, type Conversation } from "../lib/api";
 
 export function DashboardPage() {
-  const { user, logout } = useAuth();
+  const { user, logout, token } = useAuth();
+  const navigate = useNavigate();
   const toast = useToast();
   const [params, setParams] = useSearchParams();
   const { data: documents } = useDocuments();
@@ -35,6 +36,7 @@ export function DashboardPage() {
   const { theme, toggle: toggleTheme } = useTheme();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<Conversation | null>(null);
+  const [briefPending, setBriefPending] = useState(false);
 
   const activeConvId = params.get("conv");
   const urlSearchAll = params.get("all") === "1";
@@ -217,6 +219,20 @@ export function DashboardPage() {
     if (conv) setConfirmDelete(conv);
   }, [activeConvId, conversations]);
 
+  const handleExecutiveBrief = useCallback(async () => {
+    if (!activeConvId || !token || briefPending) return;
+    setBriefPending(true);
+    try {
+      const b = await generateExecutiveBrief(token, activeConvId);
+      navigate(`/brief/${b.id}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not generate brief";
+      toast.error("Brief failed", msg);
+    } finally {
+      setBriefPending(false);
+    }
+  }, [activeConvId, token, briefPending, navigate, toast]);
+
   const performDelete = useCallback(
     (conv: Conversation) => {
       deleteConvMut.mutate(conv.id, {
@@ -310,6 +326,20 @@ export function DashboardPage() {
         >
           <Plus size={12} strokeWidth={1.5} />
           <span>New chat</span>
+        </button>
+      )}
+      {activeConvId && hasAny && (
+        <button
+          type="button"
+          onClick={() => void handleExecutiveBrief()}
+          disabled={
+            briefPending || isStreaming || !token || createConvMut.isPending
+          }
+          className="btn-ghost inline-flex items-center gap-1.5"
+          title="One-page brief with decisions, risks, deadlines & citations"
+        >
+          <FileText size={12} strokeWidth={1.5} />
+          <span className="hidden sm:inline">Executive brief</span>
         </button>
       )}
       {activeConvId && (

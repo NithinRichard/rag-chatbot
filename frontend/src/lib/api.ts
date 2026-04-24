@@ -174,6 +174,22 @@ export interface StatsOut {
   bytes: number;
 }
 
+export interface ApiKeyListItem {
+  id: string;
+  name: string;
+  key_prefix: string;
+  last_used_at: string | null;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface ApiKeyCreateResponse {
+  id: string;
+  key: string;
+  name: string;
+  created_at: string;
+}
+
 export interface ShareOut {
   id: string;
 }
@@ -189,6 +205,34 @@ export interface SharedAnswerPublic {
 export async function getStats(token: string): Promise<StatsOut> {
   const res = await fetch(`${API_BASE}/stats`, { headers: authHeader(token) });
   return handle<StatsOut>(res);
+}
+
+export async function listApiKeys(token: string): Promise<ApiKeyListItem[]> {
+  const res = await fetch(`${API_BASE}/api-keys`, { headers: authHeader(token) });
+  return handle<ApiKeyListItem[]>(res);
+}
+
+export async function createApiKey(
+  token: string,
+  name: string
+): Promise<ApiKeyCreateResponse> {
+  const res = await fetch(`${API_BASE}/api-keys`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({ name }),
+  });
+  return handle<ApiKeyCreateResponse>(res);
+}
+
+export async function revokeApiKey(token: string, keyId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api-keys/${encodeURIComponent(keyId)}`, {
+    method: "DELETE",
+    headers: authHeader(token),
+  });
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Revoke failed (${res.status})`);
+  }
 }
 
 export async function createShare(
@@ -324,6 +368,66 @@ export async function deleteDocument(token: string, docId: string): Promise<void
     const msg = await safeDetail(res);
     throw new Error(msg || `Delete failed (${res.status})`);
   }
+}
+
+// ---------- Executive briefs ----------
+
+export interface ExecutiveBriefPayload {
+  title: string;
+  summary: string;
+  key_decisions: string[];
+  risks_and_blockers: string[];
+  deadlines_and_action_items: string[];
+  open_questions: string[];
+  key_takeaways: string[];
+  /** Populated by the server; shown as citation chips. */
+  retrieval_sources?: ChatSource[];
+}
+
+export interface BriefOut {
+  id: string;
+  title: string;
+  conversation_id: string | null;
+  payload: ExecutiveBriefPayload & Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BriefPublic {
+  id: string;
+  title: string;
+  payload: ExecutiveBriefPayload & Record<string, unknown>;
+  sources: ChatSource[];
+  created_at: string;
+}
+
+export async function generateExecutiveBrief(
+  token: string,
+  conversationId: string
+): Promise<BriefOut> {
+  const res = await fetch(`${API_BASE}/briefs/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({ conversation_id: conversationId }),
+  });
+  return handle<BriefOut>(res);
+}
+
+export async function getBrief(
+  token: string,
+  briefId: string
+): Promise<BriefOut> {
+  const res = await fetch(
+    `${API_BASE}/briefs/${encodeURIComponent(briefId)}`,
+    { headers: authHeader(token) }
+  );
+  return handle<BriefOut>(res);
+}
+
+export async function getPublicBrief(briefId: string): Promise<BriefPublic> {
+  const res = await fetch(
+    `${API_BASE}/briefs/share/${encodeURIComponent(briefId)}`
+  );
+  return handle<BriefPublic>(res);
 }
 
 export async function streamChat(
