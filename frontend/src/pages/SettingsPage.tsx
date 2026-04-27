@@ -266,7 +266,7 @@ export function SettingsPage() {
             </p>
             <pre className="mt-3 overflow-x-auto text-xs leading-relaxed">
 {`curl -X GET "http://localhost:8000/api/documents" \\
-  -H "X-API-Key: sk_live_your_key_here"`}
+  -H "X-API-Key: ragk_live_your_key_here"`}
             </pre>
           </div>
         </Section>

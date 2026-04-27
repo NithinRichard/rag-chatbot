@@ -117,7 +117,7 @@ def main() -> int:
     )
     _assert(status == 201 and isinstance(body, dict), f"create api key failed: {status} {body}")
     api_key = str(body.get("key") or "")
-    _assert(api_key.startswith("sk_live_"), f"invalid api key returned: {body}")
+    _assert(api_key.startswith("ragk_live_"), f"invalid api key returned: {body}")
 
     # 5) API-key protected endpoint
     status, body = _json_request(

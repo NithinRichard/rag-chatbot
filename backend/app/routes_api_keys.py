@@ -26,7 +26,7 @@ async def create_api_key(
     if not name:
         raise HTTPException(status_code=400, detail="API key name cannot be empty")
 
-    raw_key = "sk_live_" + secrets.token_hex(16)
+    raw_key = "ragk_live_" + secrets.token_hex(16)
     key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
     prefix = raw_key[:12]
 
