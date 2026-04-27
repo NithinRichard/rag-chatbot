@@ -165,7 +165,7 @@ async def get_document_file(
 async def update_document(
     doc_id: str,
     payload: DocumentUpdate,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> DocumentOut:
     filename = payload.filename.strip()
@@ -193,7 +193,7 @@ async def update_document(
 )
 async def delete_document(
     doc_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> Response:
     stmt = select(Document).where(
@@ -373,7 +373,7 @@ async def rename_conversation(
 )
 async def delete_conversation(
     conv_id: str,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> Response:
     conv = await _owned_conversation(conv_id, user, session)
@@ -556,7 +556,7 @@ async def get_brief_shared(
 @router.post("/chat")
 async def chat(
     payload: ChatRequest,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> StreamingResponse:
     await check_request_quota(user, session)

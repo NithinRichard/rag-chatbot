@@ -13,6 +13,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -219,7 +220,7 @@ class AdminStats(Base):
     __tablename__ = "admin_stats"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    date: Mapped[date] = mapped_column(date, unique=True, nullable=False)
+    date: Mapped[date] = mapped_column(Date, unique=True, nullable=False)
     daily_active_users: Mapped[int] = mapped_column(Integer, default=0)
     total_requests: Mapped[int] = mapped_column(Integer, default=0)
     total_documents: Mapped[int] = mapped_column(Integer, default=0)

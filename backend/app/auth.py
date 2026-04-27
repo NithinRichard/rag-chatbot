@@ -64,6 +64,9 @@ auth_backend = AuthenticationBackend(
 fastapi_users = FastAPIUsers[User, uuid.UUID](get_user_manager, [auth_backend])
 
 current_active_user = fastapi_users.current_user(active=True)
+optional_current_active_user = fastapi_users.current_user(
+    active=True, optional=True
+)
 
 
 async def get_api_key(
@@ -108,15 +111,12 @@ def require_superuser(user: User = Depends(current_active_user)) -> User:
 
 async def get_current_user_or_api_key(
     request: Request,
+    user_from_jwt: User | None = Depends(optional_current_active_user),
     session: "AsyncSession" = Depends(get_async_session),
 ) -> User:
     """Authenticate via JWT Bearer token OR X-API-Key header. Raises 401 if neither is valid."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        try:
-            return await current_active_user(request)
-        except HTTPException:
-            pass
+    if user_from_jwt is not None:
+        return user_from_jwt
 
     raw_key = request.headers.get("X-API-Key")
     if raw_key:
@@ -130,15 +130,12 @@ async def get_current_user_or_api_key(
 
 async def get_optional_user(
     request: Request,
+    user_from_jwt: User | None = Depends(optional_current_active_user),
     session: "AsyncSession" = Depends(get_async_session),
 ) -> User | None:
     """Return User via JWT Bearer or X-API-Key header. Returns None if neither is provided (does NOT raise)."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        try:
-            return await current_active_user(request)
-        except HTTPException:
-            pass
+    if user_from_jwt is not None:
+        return user_from_jwt
 
     raw_key = request.headers.get("X-API-Key")
     if raw_key:
