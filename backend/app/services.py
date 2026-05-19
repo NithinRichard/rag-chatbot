@@ -3,19 +3,30 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
+import threading
 import uuid
+import re
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, NamedTuple
 
 from fastembed import TextEmbedding
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.vectorstores import FAISS
+import pdfplumber
+import pypdf
 from langchain_core.documents import Document as LCDocument
 from langchain_core.embeddings import Embeddings
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from .db import AsyncSessionLocal, SyncSessionLocal
+from .llm_provider import (
+    active_model,
+    active_provider,
+    get_llm,
+    require_llm_credentials,
+)
+from .models_db import Document
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +35,14 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile")
 EMBED_MODEL_NAME = os.getenv("EMBED_MODEL_NAME", "BAAI/bge-small-en-v1.5")
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
+EMBED_DIMENSION = int(os.getenv("EMBED_DIMENSION", "384"))
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "100"))
+EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "128"))
+# LLM providers enforce input/token limits (and Groq enforces TPM). Keep the
+# retrieval context compact by default; can be tuned per deployment.
+MAX_CHAT_CONTEXT_CHARS = int(os.getenv("MAX_CHAT_CONTEXT_CHARS", "12000"))
+MAX_CHAT_CONTEXT_CHUNK_CHARS = int(os.getenv("MAX_CHAT_CONTEXT_CHUNK_CHARS", "1500"))
 TOP_K = int(os.getenv("TOP_K", "4"))
 K_PER_DOC = int(os.getenv("K_PER_DOC", "2"))
 GLOBAL_TOP_K = int(os.getenv("GLOBAL_TOP_K", "6"))
@@ -42,8 +59,8 @@ _prompt = ChatPromptTemplate.from_messages(
     [("system", SYSTEM_PROMPT), ("human", "{input}")]
 )
 
-_vectorstore_cache: dict[tuple[str, str], FAISS] = {}
 _embeddings_singleton: Embeddings | None = None
+_embeddings_lock = threading.Lock()
 
 
 class LocalFastEmbed(Embeddings):
@@ -57,7 +74,12 @@ class LocalFastEmbed(Embeddings):
         self._model = TextEmbedding(model_name=model_name)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return [vec.tolist() for vec in self._model.embed(texts)]
+        out: list[list[float]] = []
+        batch_size = max(1, EMBED_BATCH_SIZE)
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            out.extend(vec.tolist() for vec in self._model.embed(batch))
+        return out
 
     def embed_query(self, text: str) -> list[float]:
         return next(iter(self._model.embed([text]))).tolist()
@@ -71,20 +93,169 @@ class EmptyPDFError(Exception):
     pass
 
 
+class PDFTooLargeError(Exception):
+    pass
+
+
+class ProcessedPDF(NamedTuple):
+    doc_id: str
+    chunks: int
+    page_count: int
+    char_count: int
+
+
+_CID_RE = re.compile(r"\(cid:\d+\)")
+
+
+def _clean_extracted_text(text: str) -> str:
+    """Normalize PDF-extracted text for indexing.
+
+    Some PDFs (notably legal scans / embedded fonts) yield `(cid:NNN)` glyph
+    placeholders from pdfplumber/pdfminer. Strip these so the LLM doesn't see
+    encoded garbage and retrieval stays meaningful.
+    """
+    t = (text or "").replace("\x00", "")
+    t = _CID_RE.sub(" ", t)
+    t = " ".join(t.split())
+    return t
+
+
 def _require_groq_key() -> None:
-    if not os.getenv("GROQ_API_KEY"):
-        raise RuntimeError(
-            "GROQ_API_KEY is not set. Get a free key at https://console.groq.com "
-            "and put it in backend/.env."
-        )
+    """Backwards-compatible shim — delegates to the pluggable LLM provider.
+
+    Kept under the old name so any external callers / scripts continue to work.
+    Validates whichever provider is active (Groq or Ollama).
+    """
+    require_llm_credentials()
 
 
 def _embeddings() -> Embeddings:
     global _embeddings_singleton
     if _embeddings_singleton is None:
-        logger.info("Loading embedding model: %s", EMBED_MODEL_NAME)
-        _embeddings_singleton = LocalFastEmbed(EMBED_MODEL_NAME)
+        with _embeddings_lock:
+            if _embeddings_singleton is None:
+                logger.info("Loading embedding model: %s", EMBED_MODEL_NAME)
+                _embeddings_singleton = LocalFastEmbed(EMBED_MODEL_NAME)
     return _embeddings_singleton
+
+
+def warmup_embeddings() -> None:
+    """Load embedding weights before uploads so the model fetch doesn't run mid-request."""
+    logger.info("Embedding warmup: fetching model %s if needed", EMBED_MODEL_NAME)
+    emb = _embeddings()
+    _ = emb.embed_query("warmup")
+    logger.info("Embedding warmup: model ready")
+
+
+def delete_index(user_id: str, doc_id: str) -> None:
+    """No-op — kept for compatibility. No FAISS indexes to delete."""
+    pass
+
+
+def _chunk_text_with_overlap(text: str, chunk_size: int, overlap: int) -> list[str]:
+    """Split text into chunks with overlap to preserve context across boundaries."""
+    if not text.strip():
+        return []
+
+    if len(text) <= chunk_size:
+        return [text.strip()]
+
+    chunks = []
+    start = 0
+
+    while start < len(text):
+        end = start + chunk_size
+
+        # Try to break at a sentence boundary
+        if end < len(text):
+            search_start = max(start, end - 200)
+            for i in range(end, search_start, -1):
+                if text[i] in '.!?' and (i + 1 >= len(text) or text[i + 1] == ' '):
+                    end = i + 1
+                    break
+
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+
+        start = end - overlap
+        if start >= len(text):
+            break
+
+    return chunks
+
+
+def _store_chunks(
+    session: Session,
+    document_id: str,
+    user_id: PG_UUID,
+    chunks: list[tuple[str, int, int]],  # (text, page_num, chunk_index)
+    embeddings: list[list[float]],
+) -> None:
+    """Bulk-insert all chunks+embeddings in a single execute call."""
+    if len(chunks) != len(embeddings):
+        raise ValueError("Number of chunks and embeddings must match")
+
+    if not chunks:
+        return
+
+    chunk_data = [
+        {
+            "id": uuid.uuid4(),
+            "document_id": document_id,
+            "user_id": user_id,
+            "text": chunk_text,
+            "page_num": page_num,
+            "chunk_index": chunk_idx,
+            "embedding": embedding,
+        }
+        for (chunk_text, page_num, chunk_idx), embedding in zip(chunks, embeddings)
+    ]
+
+    stmt = text("""
+        INSERT INTO chunks (id, document_id, user_id, text, page_num, chunk_index, embedding, created_at)
+        VALUES (:id, :document_id, :user_id, :text, :page_num, :chunk_index, :embedding, NOW())
+    """)
+    session.execute(stmt, chunk_data)
+    session.commit()
+
+
+def _retrieve_similar_chunks(
+    session: Session,
+    user_id: PG_UUID,
+    query_embedding: list[float],
+    limit: int = TOP_K,
+) -> list[tuple[str, int, str, float]]:
+    """Retrieve similar chunks using cosine vector similarity search."""
+    embedding_str = "[" + ",".join(f"{x:.6f}" for x in query_embedding) + "]"
+
+    stmt = text(f"""
+        SELECT
+            c.text,
+            c.page_num,
+            d.filename as source,
+            1 - (c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})) as similarity
+        FROM chunks c
+        JOIN documents d ON c.document_id = d.id
+        WHERE c.user_id = :user_id
+        ORDER BY c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})
+        LIMIT :limit
+    """)
+
+    result = session.execute(stmt, {"user_id": user_id, "limit": limit})
+    return [
+        (row.text, row.page_num, row.source, float(row.similarity))
+        for row in result.fetchall()
+    ]
+
+
+def _delete_document_chunks(session: Session, document_id: str) -> None:
+    """Delete all chunks for a document."""
+    session.execute(
+        text("DELETE FROM chunks WHERE document_id = :document_id"),
+        {"document_id": document_id},
+    )
+    session.commit()
 
 
 def _safe_token(token: str) -> str:
@@ -110,116 +281,167 @@ def pdf_path(user_id: str, doc_id: str) -> Path:
     return _index_path(user_id, doc_id) / "source.pdf"
 
 
+def _extract_pages_pypdf(src: Path) -> list[tuple[int, str]]:
+    """Fast text extraction using pypdf (no layout analysis).
+
+    Returns list of (1-based page_num, text) for pages with content.
+    Falls back to empty string per page on any error.
+    """
+    pages: list[tuple[int, str]] = []
+    try:
+        reader = pypdf.PdfReader(str(src))
+        for i, page in enumerate(reader.pages):
+            try:
+                raw = page.extract_text() or ""
+            except Exception:
+                raw = ""
+            pages.append((i + 1, raw))
+    except Exception as exc:
+        logger.warning("pypdf extraction failed (%s), will fall back to pdfplumber", exc)
+        return []
+    return pages
+
+
+def _extract_pages_pdfplumber(src: Path) -> list[tuple[int, str]]:
+    """Slower but more accurate extraction using pdfplumber (layout-aware)."""
+    pages: list[tuple[int, str]] = []
+    with pdfplumber.open(src) as pdf:
+        for i, page in enumerate(pdf.pages):
+            try:
+                raw = page.extract_text() or ""
+                page.flush_cache()
+            except Exception:
+                raw = ""
+            pages.append((i + 1, raw))
+    return pages
+
+
 def process_pdf(
     file_path: str | Path,
     filename: str,
     user_id: str,
-) -> tuple[str, int]:
-    """Load, split, embed, and persist a PDF under data/{user_id}/{doc_id}.
+    doc_id: str | None = None,
+) -> ProcessedPDF:
+    """Stream-process PDF: extract → chunk → embed → store in rolling batches.
 
-    Returns (doc_id, chunk_count). Deletes the source PDF after indexing.
+    Uses pypdf for fast text extraction; falls back to pdfplumber when pypdf
+    yields no text (e.g. complex layout PDFs).
+    Never holds more than FLUSH_EVERY chunks in memory at once.
+    Handles any size PDF — no page or character limits.
     """
     src = Path(file_path)
     if not src.exists():
         raise FileNotFoundError(f"PDF not found at {src}")
 
-    doc_id = uuid.uuid4().hex
+    doc_id = doc_id or uuid.uuid4().hex
+    FLUSH_EVERY = 100  # keep peak RAM low — 100 chunks ~ 10MB vs 500 chunks ~ 50MB
 
     try:
-        loader = PyPDFLoader(str(src))
-        docs = loader.load()
-        if not docs:
-            raise EmptyPDFError("PDF contained no pages.")
-
-        for d in docs:
-            d.metadata["source"] = filename
-            d.metadata["doc_id"] = doc_id
-
-        non_empty = [d for d in docs if (d.page_content or "").strip()]
-        total_chars = sum(len((d.page_content or "").strip()) for d in non_empty)
         logger.info(
-            "PDF loaded: pages=%d non_empty=%d total_chars=%d file=%s user=%s",
-            len(docs), len(non_empty), total_chars, filename, user_id,
+            "PDF processing started: file=%s size_bytes=%d user=%s",
+            filename, src.stat().st_size, user_id,
         )
-        if total_chars < 20:
-            raise EmptyPDFError(
-                "Could not extract text from this PDF. It looks like a scanned "
-                "or image-only document — try a text-based PDF."
+
+        user_uuid = uuid.UUID(user_id)
+        total_chars = 0
+        total_chunks_stored = 0
+        chunk_index = 0
+        pending: list[tuple[str, int, int]] = []  # (text, page_num, chunk_idx)
+
+        def flush(session: Session) -> None:
+            nonlocal total_chunks_stored, pending
+            if not pending:
+                return
+            texts = [c[0] for c in pending]
+            embeddings = _embeddings().embed_documents(texts)
+            _store_chunks(session, doc_id, user_uuid, pending, embeddings)
+            total_chunks_stored += len(pending)
+            pending = []  # free memory immediately
+
+        # --- Fast path: try pypdf first (3-5× faster than pdfplumber) ---
+        raw_pages = _extract_pages_pypdf(src)
+
+        # Check if pypdf got meaningful text; if not, fall back to pdfplumber
+        pypdf_chars = sum(len(t) for _, t in raw_pages)
+        if pypdf_chars < 100 and raw_pages:
+            logger.info(
+                "pypdf yielded only %d chars, falling back to pdfplumber for %s",
+                pypdf_chars, filename,
             )
+            raw_pages = _extract_pages_pdfplumber(src)
+        elif not raw_pages:
+            logger.info("pypdf failed entirely, falling back to pdfplumber for %s", filename)
+            raw_pages = _extract_pages_pdfplumber(src)
 
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=CHUNK_SIZE,
-            chunk_overlap=CHUNK_OVERLAP,
-            add_start_index=True,
-        )
-        splits = splitter.split_documents(non_empty)
-        if not splits:
-            raise EmptyPDFError(
-                f"Extracted {total_chars} chars but produced no chunks."
-            )
+        page_count = len(raw_pages)
+        logger.info("PDF opened: %d pages, streaming pipeline starting...", page_count)
 
-        vectorstore = FAISS.from_documents(
-            documents=splits, embedding=_embeddings()
-        )
+        with SyncSessionLocal() as session:
+            for i, (page_num, raw) in enumerate(raw_pages):
+                page_text = _clean_extracted_text(raw)
+                if not page_text.strip():
+                    continue
 
-        index_dir = _index_path(user_id, doc_id)
-        index_dir.mkdir(parents=True, exist_ok=True)
-        vectorstore.save_local(str(index_dir))
-        _vectorstore_cache[(user_id, doc_id)] = vectorstore
+                total_chars += len(page_text)
 
-        persisted_pdf = index_dir / "source.pdf"
-        try:
-            shutil.copyfile(src, persisted_pdf)
-        except OSError as e:
-            logger.warning("Failed to persist source PDF for doc=%s: %s", doc_id, e)
+                for chunk in _chunk_text_with_overlap(page_text, CHUNK_SIZE, CHUNK_OVERLAP):
+                    if chunk.strip():
+                        pending.append((chunk.strip(), page_num, chunk_index))
+                        chunk_index += 1
+
+                # Flush when batch is full — embed + insert + free memory
+                if len(pending) >= FLUSH_EVERY:
+                    flush(session)
+                    logger.info(
+                        "Progress: page %d/%d | chunks stored: %d",
+                        i + 1, page_count, total_chunks_stored,
+                    )
+
+            # Final leftover batch
+            flush(session)
+
+            if total_chunks_stored == 0:
+                if total_chars < 20:
+                    raise EmptyPDFError(
+                        "Could not extract text from this PDF. "
+                        "It may be a scanned or image-only document."
+                    )
+                raise EmptyPDFError(
+                    f"Extracted {total_chars} chars but produced no chunks."
+                )
+
+            # Update document record
+            document = session.get(Document, doc_id)
+            if document:
+                document.chunks = total_chunks_stored
+                document.indexed_chunks = total_chunks_stored
+                document.total_chunks = total_chunks_stored
+                document.page_count = page_count
+                document.char_count = total_chars
+                document.status = "ready"
+                document.error_message = None
+                session.commit()
+            else:
+                logger.warning("Document record not found for doc_id=%s", doc_id)
 
         logger.info(
-            "Indexed user=%s doc_id=%s chunks=%d file=%s",
-            user_id, doc_id, len(splits), filename,
+            "PDF done: user=%s doc_id=%s chunks=%d pages=%d chars=%d file=%s",
+            user_id, doc_id, total_chunks_stored, page_count, total_chars, filename,
         )
-        return doc_id, len(splits)
+
+        return ProcessedPDF(
+            doc_id=doc_id,
+            chunks=total_chunks_stored,
+            page_count=page_count,
+            char_count=total_chars,
+        )
+
     finally:
         try:
             if src.exists():
                 src.unlink()
         except OSError as e:
             logger.warning("Failed to delete temp PDF %s: %s", src, e)
-
-
-def delete_index(user_id: str, doc_id: str) -> None:
-    """Remove the on-disk FAISS index and drop the cache entry."""
-    _vectorstore_cache.pop((user_id, doc_id), None)
-    index_dir = _index_path(user_id, doc_id)
-    if index_dir.exists():
-        for p in index_dir.iterdir():
-            try:
-                p.unlink()
-            except OSError as e:
-                logger.warning("Failed to delete %s: %s", p, e)
-        try:
-            index_dir.rmdir()
-        except OSError as e:
-            logger.warning("Failed to rmdir %s: %s", index_dir, e)
-
-
-def _load_vectorstore(user_id: str, doc_id: str) -> FAISS:
-    key = (user_id, doc_id)
-    if key in _vectorstore_cache:
-        return _vectorstore_cache[key]
-
-    index_dir = _index_path(user_id, doc_id)
-    if not index_dir.exists():
-        raise DocumentNotFoundError(
-            f"No index for user={user_id} doc_id={doc_id}"
-        )
-
-    vs = FAISS.load_local(
-        str(index_dir),
-        _embeddings(),
-        allow_dangerous_deserialization=True,
-    )
-    _vectorstore_cache[key] = vs
-    return vs
 
 
 def _format_context(docs: list[LCDocument]) -> str:
@@ -231,7 +453,10 @@ def _format_context(docs: list[LCDocument]) -> str:
         if isinstance(page, int):
             label += f" p. {page + 1}"
         label += "] "
-        parts.append(f"{label}{d.page_content}")
+        content = (d.page_content or "").strip()
+        if MAX_CHAT_CONTEXT_CHUNK_CHARS > 0 and len(content) > MAX_CHAT_CONTEXT_CHUNK_CHARS:
+            content = content[:MAX_CHAT_CONTEXT_CHUNK_CHARS].rstrip() + "…"
+        parts.append(f"{label}{content}")
     return "\n\n---\n\n".join(parts)
 
 
@@ -252,30 +477,43 @@ def _sources_payload(docs: list[LCDocument]) -> list[dict]:
 
 
 def _retrieve_single(user_id: str, doc_id: str, question: str) -> list[LCDocument]:
-    vs = _load_vectorstore(user_id, doc_id)
-    return vs.as_retriever(search_kwargs={"k": TOP_K}).invoke(question)
+    """Retrieve relevant chunks for a single document using vector search."""
+    with SyncSessionLocal() as session:
+        user_uuid = uuid.UUID(user_id)
+        query_embedding = _embeddings().embed_query(question)
+        results = _retrieve_similar_chunks(
+            session=session,
+            user_id=user_uuid,
+            query_embedding=query_embedding,
+            limit=TOP_K,
+        )
+        return [
+            LCDocument(
+                page_content=t,
+                metadata={"source": source, "page": page_num - 1, "similarity": sim},
+            )
+            for t, page_num, source, sim in results
+        ]
 
 
 def _retrieve_global(user_id: str, doc_ids: list[str], question: str) -> list[LCDocument]:
-    """Search every doc the user owns, merge by similarity score, take top N."""
-    scored: list[tuple[float, LCDocument]] = []
-    for did in doc_ids:
-        try:
-            vs = _load_vectorstore(user_id, did)
-        except DocumentNotFoundError:
-            logger.warning("Stale doc_id in DB, missing index: user=%s doc=%s", user_id, did)
-            continue
-        try:
-            hits = vs.similarity_search_with_score(question, k=K_PER_DOC)
-        except Exception as e:
-            logger.exception("Similarity search failed for doc=%s: %s", did, e)
-            continue
-        for doc, score in hits:
-            scored.append((float(score), doc))
-
-    # FAISS L2: lower score == closer. Sort ascending, take top GLOBAL_TOP_K.
-    scored.sort(key=lambda t: t[0])
-    return [d for _, d in scored[:GLOBAL_TOP_K]]
+    """Search across all documents the user owns using vector search."""
+    with SyncSessionLocal() as session:
+        user_uuid = uuid.UUID(user_id)
+        query_embedding = _embeddings().embed_query(question)
+        results = _retrieve_similar_chunks(
+            session=session,
+            user_id=user_uuid,
+            query_embedding=query_embedding,
+            limit=GLOBAL_TOP_K,
+        )
+        return [
+            LCDocument(
+                page_content=t,
+                metadata={"source": source, "page": page_num - 1, "similarity": sim},
+            )
+            for t, page_num, source, sim in results
+        ]
 
 
 def sse_encode(payload: dict) -> str:
@@ -291,32 +529,25 @@ _TITLE_PROMPT = ChatPromptTemplate.from_messages(
             "answer, reply with a 3-6 word title that describes the topic. "
             "Title Case. No quotes. No trailing punctuation. No emojis.",
         ),
-        (
-            "human",
-            "Question:\n{question}\n\nAnswer:\n{answer}\n\nTitle:",
-        ),
+        ("human", "Question:\n{question}\n\nAnswer:\n{answer}\n\nTitle:"),
     ]
 )
 
 
 async def generate_conversation_title(question: str, answer: str) -> str | None:
-    """Ask Groq for a short topical title. Returns None if anything goes wrong."""
+    """Ask the active LLM for a short topical title. Returns None on failure."""
     try:
-        _require_groq_key()
+        require_llm_credentials()
     except RuntimeError:
         return None
     try:
-        llm = ChatGroq(model=CHAT_MODEL, streaming=False, temperature=0.2)
+        llm = get_llm(streaming=False, temperature=0.2)
         chain = _TITLE_PROMPT | llm
         result = await chain.ainvoke(
-            {
-                "question": question[:2000],
-                "answer": answer[:2000],
-            }
+            {"question": question[:2000], "answer": answer[:2000]}
         )
         raw = getattr(result, "content", "") or ""
         title = raw.strip().strip("\"'").splitlines()[0].strip()
-        # Drop trailing punctuation and keep within column limit.
         while title and title[-1] in ".!?,;:":
             title = title[:-1].rstrip()
         return title[:80] or None
@@ -326,6 +557,24 @@ async def generate_conversation_title(question: str, answer: str) -> str | None:
 
 
 SSE_TERMINATOR = "data: [DONE]\n\n"
+
+
+def _safe_llm_error_message(exc: Exception) -> str:
+    """Return a user-facing, non-sensitive error message for LLM API failures."""
+    name = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    msg = (
+        getattr(exc, "message", None)
+        or getattr(exc, "detail", None)
+        or str(exc)
+        or ""
+    )
+    msg = " ".join(str(msg).split())
+    if len(msg) > 300:
+        msg = msg[:300].rstrip() + "…"
+    if isinstance(status, int):
+        return f"LLM error ({status}): {msg}" if msg else f"LLM error ({status}): {name}"
+    return f"LLM error: {msg}" if msg and msg != name else f"LLM error: {name}"
 
 
 async def stream_chat_events(
@@ -358,15 +607,17 @@ async def stream_chat_events(
         return
 
     context = _format_context(retrieved)
+    if MAX_CHAT_CONTEXT_CHARS > 0 and len(context) > MAX_CHAT_CONTEXT_CHARS:
+        context = context[:MAX_CHAT_CONTEXT_CHARS]
     yield {"sources": _sources_payload(retrieved)}
 
     try:
-        _require_groq_key()
+        require_llm_credentials()
     except RuntimeError as e:
         yield {"error": str(e)}
         return
 
-    llm = ChatGroq(model=CHAT_MODEL, streaming=True, temperature=0)
+    llm = get_llm(streaming=True, temperature=0)
     chain = _prompt | llm
 
     try:
@@ -376,10 +627,10 @@ async def stream_chat_events(
                 yield {"token": token}
     except Exception as e:
         logger.exception("LLM stream failed")
-        yield {"error": f"LLM error: {type(e).__name__}"}
+        yield {"error": _safe_llm_error_message(e)}
 
 
-# ---------- Executive brief (one-click, any business / document set) ----------
+# ---------- Executive brief ---------------------------------------------------
 
 BRIEF_RETRIEVAL_QUERY = (
     "Summarize key business decisions, financial or operational risks, deadlines, "
@@ -417,10 +668,8 @@ _BRIEF_JSON_PROMPT = ChatPromptTemplate.from_messages(
 
 
 def _format_dialogue_for_brief(messages: list[object], max_chars: int = 12000) -> str:
-    """Last N messages, capped by size (ORM ChatMessage or any object with role/content)."""
     lines: list[str] = []
     total = 0
-    # chronological
     for m in messages[-40:]:
         role = getattr(m, "role", "") or ""
         content = (getattr(m, "content", None) or "").strip()
@@ -451,10 +700,10 @@ def _parse_llm_json_object(text: str) -> dict:
     t = (text or "").strip()
     if "```" in t:
         i = t.find("```")
-        t = t[i + 3 :]
+        t = t[i + 3:]
         if t.lstrip().lower().startswith("json"):
             nl = t.find("\n")
-            t = t[nl + 1 :] if nl != -1 else t
+            t = t[nl + 1:] if nl != -1 else t
         j = t.rfind("```")
         if j != -1:
             t = t[:j]
@@ -462,7 +711,7 @@ def _parse_llm_json_object(text: str) -> dict:
     e = t.rfind("}")
     if s == -1 or e == -1 or e <= s:
         raise ValueError("No JSON object in model output")
-    return json.loads(t[s : e + 1])
+    return json.loads(t[s: e + 1])
 
 
 def _sections_from_parsed(data: dict):
@@ -473,9 +722,7 @@ def _sections_from_parsed(data: dict):
         summary=str(data.get("summary") or "")[:4000],
         key_decisions=_as_str_list(data.get("key_decisions")),
         risks_and_blockers=_as_str_list(data.get("risks_and_blockers")),
-        deadlines_and_action_items=_as_str_list(
-            data.get("deadlines_and_action_items")
-        ),
+        deadlines_and_action_items=_as_str_list(data.get("deadlines_and_action_items")),
         open_questions=_as_str_list(data.get("open_questions")),
         key_takeaways=_as_str_list(data.get("key_takeaways")),
     )
@@ -529,8 +776,8 @@ async def generate_executive_brief(
     context = _format_context(retrieved)
     sources = _sources_payload(retrieved)
 
-    _require_groq_key()
-    llm = ChatGroq(model=CHAT_MODEL, streaming=False, temperature=0.1)
+    require_llm_credentials()
+    llm = get_llm(streaming=False, temperature=0.1)
     chain = _BRIEF_JSON_PROMPT | llm
     result = await chain.ainvoke(
         {

@@ -101,14 +101,15 @@ export function DocumentList({
   }
 
   const docs: DocumentOut[] = data ?? [];
+  const readyCount = docs.filter((d) => d.status === "ready").length;
 
   return (
     <>
       <div className="flex flex-col gap-1.5">
         <SearchAllRow
           active={searchAll}
-          disabled={docs.length === 0}
-          count={docs.length}
+          disabled={readyCount === 0}
+          count={readyCount}
           onClick={onSearchAll}
         />
 
@@ -124,6 +125,7 @@ export function DocumentList({
               const isActive = !searchAll && doc.id === selectedDocId;
               const isDeleting = del.isPending && del.variables === doc.id;
               const isEditing = editingId === doc.id;
+              const isReady = doc.status === "ready";
               const isRenaming =
                 rename.isPending && rename.variables?.docId === doc.id;
               return (
@@ -138,10 +140,10 @@ export function DocumentList({
                   tabIndex={isEditing ? -1 : 0}
                   aria-current={isActive ? "true" : undefined}
                   onClick={() => {
-                    if (!isEditing) onSelect(doc.id);
+                    if (!isEditing && isReady) onSelect(doc.id);
                   }}
                   onKeyDown={(e) => {
-                    if (isEditing) return;
+                    if (isEditing || !isReady) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       onSelect(doc.id);
@@ -149,7 +151,8 @@ export function DocumentList({
                   }}
                   className={[
                     "group flex items-start gap-3 p-3 border transition-colors",
-                    isEditing ? "cursor-default" : "cursor-pointer",
+                    isEditing ? "cursor-default" : isReady ? "cursor-pointer" : "cursor-not-allowed",
+                    !isReady ? "opacity-75" : "",
                     isActive
                       ? "border-ink bg-ink text-inverse"
                       : "border-[var(--color-border)] hover:border-ink bg-surface",
@@ -194,7 +197,7 @@ export function DocumentList({
                           : "text-[var(--color-ink-muted)]",
                       ].join(" ")}
                     >
-                      {isRenaming ? "Saving…" : `${doc.chunks} chunks`}
+                      {isRenaming ? "Saving..." : documentMeta(doc)}
                     </p>
                   </div>
                   {!isEditing && (
@@ -396,4 +399,15 @@ function SearchAllRow({
 
 function truncate(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+function documentMeta(doc: DocumentOut): string {
+  if (doc.status === "queued") return "Queued for indexing";
+  if (doc.status === "processing") return "Indexing in background";
+  if (doc.status === "failed") {
+    return doc.error_message ? `Failed: ${doc.error_message}` : "Indexing failed";
+  }
+  const chunks = doc.chunks.toLocaleString();
+  const pages = doc.page_count ? ` - ${doc.page_count.toLocaleString()} pages` : "";
+  return `${chunks} chunks${pages}`;
 }

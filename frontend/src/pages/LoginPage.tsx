@@ -76,7 +76,16 @@ export function LoginPage() {
           )}
         </button>
 
-        <p className="mt-2 font-serif text-sm text-[var(--color-ink-muted)]">
+        <p className="mt-5 text-center">
+          <Link
+            to="/forgot-password"
+            className="font-serif text-sm text-ink underline underline-offset-4 decoration-[var(--color-border)] hover:decoration-[var(--color-ink)]"
+          >
+            Forgot password?
+          </Link>
+        </p>
+
+        <p className="mt-3 font-serif text-sm text-[var(--color-ink-muted)] text-center">
           No account?{" "}
           <Link
             to="/register"

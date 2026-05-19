@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -13,6 +16,7 @@ from .auth import auth_backend, fastapi_users
 from .migrations import run_migrations
 from .models_db import (  # noqa: F401  (ensure mappers registered)
     ApiKey,
+    BillingPayment,
     Brief,
     ChatMessage,
     Conversation,
@@ -23,7 +27,10 @@ from .models_db import (  # noqa: F401  (ensure mappers registered)
 from .routes import router as api_router
 from .routes_api_keys import router as api_keys_router
 from .routes_admin import router as admin_router
+from .routes_password_reset import router as password_reset_router
 from .schemas import UserCreate, UserRead, UserUpdate
+from .services import warmup_embeddings
+from .llm_provider import active_model, active_provider
 
 load_dotenv()
 
@@ -48,6 +55,20 @@ def _parse_origins(raw: str | None) -> list[str]:
 async def lifespan(app: FastAPI):
     logger.info("Startup: running database migrations")
     await run_migrations()
+    skip_warm = os.getenv("SKIP_EMBEDDING_WARMUP", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if skip_warm:
+        logger.warning(
+            "SKIP_EMBEDDING_WARMUP is set — first PDF upload may spend minutes downloading the embedding model."
+        )
+    else:
+        logger.info(
+            "Startup: warming up embedding model (runs off-thread; required for fast uploads)"
+        )
+        await asyncio.to_thread(warmup_embeddings)
     yield
 
 
@@ -84,6 +105,36 @@ app.include_router(
 app.include_router(api_router)
 app.include_router(api_keys_router)
 app.include_router(admin_router)
+app.include_router(password_reset_router)
+
+
+@app.middleware("http")
+async def request_observability_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        logger.exception(
+            "request_failed request_id=%s method=%s path=%s duration_ms=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            duration_ms,
+        )
+        raise
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    response.headers["X-Request-ID"] = request_id
+    logger.info(
+        "request_completed request_id=%s method=%s path=%s status=%s duration_ms=%s",
+        request_id,
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration_ms,
+    )
+    return response
 
 
 @app.get("/api/health")
@@ -94,6 +145,8 @@ def health() -> dict[str, object]:
             "status": "ok",
             "service": "ai-doc-search",
             "version": app.version,
+            "llm_provider": active_provider(),
+            "llm_model": active_model(),
         },
     }
 

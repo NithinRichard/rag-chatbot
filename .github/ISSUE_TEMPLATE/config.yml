@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or discussion
+    url: https://github.com/orgs/community/discussions
+    about: For open-ended questions, please use GitHub Discussions instead of an issue.
+  - name: Security vulnerability
+    url: https://github.com/.github/blob/main/SECURITY.md
+    about: Please report security issues privately — see SECURITY.md, not a public issue.

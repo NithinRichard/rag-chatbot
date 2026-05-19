@@ -1,33 +1,64 @@
 from __future__ import annotations
 
+import asyncio
 import logging
-import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from .auth import current_active_user, get_current_user_or_api_key
+from .auth import ADMIN_EMAILS, current_active_user, get_current_user_or_api_key
 from .db import AsyncSessionLocal, get_async_session
-from .models_db import Brief, ChatMessage, Conversation, Document, SharedAnswer, User
+from .indexing_queue import enqueue_document_indexing
+from .models_db import (
+    BillingPayment,
+    Brief,
+    ChatMessage,
+    Conversation,
+    Document,
+    SharedAnswer,
+    User,
+)
 from .quotas import (
     check_request_quota,
     check_upload_quota,
     decrement_document_count,
+    decrement_storage,
+    effective_tier,
+    get_tier_limits,
     increment_document_count,
     increment_request_count,
     increment_storage,
 )
+from .rate_limit import limit_brief, limit_chat, limit_share, limit_upload
 from .schemas import (
+    AccountDeleteRequest,
+    BillingConfirmRequest,
+    BillingPaymentOut,
+    BillingStatus,
+    CheckoutUrl,
     BriefGenerateRequest,
     BriefOut,
     BriefPublic,
+    PortalUrl,
     ChatRequest,
+    ShareListItem,
     ConversationCreate,
     ConversationDetail,
     ConversationOut,
@@ -41,15 +72,30 @@ from .schemas import (
     SourceRef,
     StatsOut,
     UploadResponse,
+    UserRead,
+)
+from .stripe_service import (
+    WEBHOOK_EVENTS_ACTIVATE_PRO,
+    WEBHOOK_EVENTS_MARK_FAILED,
+    RAZORPAY_PLAN_AMOUNT_PAISA,
+    RAZORPAY_PLAN_CURRENCY,
+    cancel_payment_link,
+    confirm_razorpay_payment_upgrade,
+    create_checkout_session,
+    create_portal_session,
+    failed_status_from_event,
+    handle_webhook,
+    merged_notes_from_webhook_body,
+    payment_fields_from_event,
+    subscription_fields_from_event,
 )
 from .services import (
     SSE_TERMINATOR,
-    EmptyPDFError,
+    DATA_DIR,
     delete_index,
     generate_conversation_title,
     generate_executive_brief,
     pdf_path,
-    process_pdf,
     sse_encode,
     stream_chat_events,
 )
@@ -57,9 +103,6 @@ from .services import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["rag"])
-
-MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB
-
 
 @router.get("/documents", response_model=list[DocumentOut])
 async def list_documents(
@@ -81,52 +124,99 @@ async def upload(
     user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> UploadResponse:
+    limit_upload(user.id.hex)
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only .pdf files are accepted.")
 
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(content) > MAX_PDF_BYTES:
-        raise HTTPException(status_code=413, detail="PDF exceeds 25 MB limit.")
-
-    await check_upload_quota(user)
-
-    tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+    doc_id = uuid.uuid4().hex
+    upload_dir = DATA_DIR / "_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    upload_path = upload_dir / f"{doc_id}.pdf"
     try:
-        tmp.write(content)
-        tmp.flush()
-        tmp.close()
-        tmp_path = Path(tmp.name)
+        # Stream upload to disk to avoid loading large PDFs into RAM.
+        total_bytes = 0
+        wrote_any = False
+        # Check quota every ~8MiB to fail fast for very large uploads.
+        quota_check_every = 8 * 1024 * 1024
+        next_quota_check_at = quota_check_every
 
+        with upload_path.open("wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)  # 1MiB
+                if not chunk:
+                    break
+                wrote_any = True
+                f.write(chunk)
+                total_bytes += len(chunk)
+
+                if total_bytes >= next_quota_check_at:
+                    try:
+                        await check_upload_quota(user, total_bytes)
+                    except HTTPException as exc:
+                        if exc.status_code == 429 and "PDF exceeds" in str(exc.detail):
+                            raise HTTPException(status_code=413, detail=exc.detail) from exc
+                        raise
+                    next_quota_check_at = total_bytes + quota_check_every
+
+        if not wrote_any:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        # Final quota check against the full file size on disk.
         try:
-            doc_id, chunks = process_pdf(tmp_path, file.filename, user.id.hex)
-        except EmptyPDFError as e:
-            raise HTTPException(status_code=422, detail=str(e)) from e
-        except RuntimeError as e:
-            raise HTTPException(status_code=500, detail=str(e)) from e
+            await check_upload_quota(user, total_bytes)
+        except HTTPException as exc:
+            if exc.status_code == 429 and "PDF exceeds" in str(exc.detail):
+                raise HTTPException(status_code=413, detail=exc.detail) from exc
+            raise
 
         document = Document(
             id=doc_id,
             user_id=user.id,
             filename=file.filename,
-            chunks=chunks,
+            chunks=0,
+            status="queued",
+            indexed_chunks=0,
         )
         session.add(document)
 
-        increment_storage(user, len(content))
+        increment_storage(user, total_bytes)
         increment_document_count(user)
 
         await session.commit()
 
-        return UploadResponse(doc_id=doc_id, filename=file.filename, chunks=chunks)
+        try:
+            enqueue_document_indexing(
+                doc_id=doc_id,
+                user_id=str(user.id),
+                user_id_hex=user.id.hex,
+                filename=file.filename,
+                source_path=str(upload_path),
+                upload_bytes=total_bytes,
+            )
+        except Exception as exc:
+            upload_path.unlink(missing_ok=True)
+            await session.delete(document)
+            decrement_document_count(user)
+            decrement_storage(user, total_bytes)
+            await session.commit()
+            raise HTTPException(
+                status_code=503,
+                detail="Could not queue document indexing. Check Redis/worker.",
+            ) from exc
+
+        return UploadResponse(
+            doc_id=doc_id,
+            filename=file.filename,
+            chunks=0,
+            status="queued",
+        )
     except HTTPException:
-        Path(tmp.name).unlink(missing_ok=True)
+        upload_path.unlink(missing_ok=True)
         raise
     except Exception as e:
-        Path(tmp.name).unlink(missing_ok=True)
+        upload_path.unlink(missing_ok=True)
         logger.exception("Upload failed")
-        raise HTTPException(status_code=500, detail="Failed to process PDF.") from e
+        raise HTTPException(status_code=500, detail="Failed to upload PDF.") from e
 
 
 @router.get("/documents/{doc_id}/file")
@@ -142,6 +232,11 @@ async def get_document_file(
     document = result.scalar_one_or_none()
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
+    if document.status != "ready":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Document is {document.status}. Wait until indexing is ready.",
+        )
 
     path = pdf_path(user.id.hex, doc_id)
     if not path.exists():
@@ -158,6 +253,91 @@ async def get_document_file(
             "Content-Disposition": f'inline; filename="{safe_name}"',
             "Cache-Control": "private, max-age=60",
         },
+    )
+
+
+@router.get("/documents/{doc_id}/status", response_model=DocumentOut)
+async def get_document_status(
+    doc_id: str,
+    user: User = Depends(get_current_user_or_api_key),
+    session: AsyncSession = Depends(get_async_session),
+) -> DocumentOut:
+    stmt = select(Document).where(
+        Document.id == doc_id, Document.user_id == user.id
+    )
+    document = (await session.execute(stmt)).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return DocumentOut.model_validate(document)
+
+
+@router.get("/documents/{doc_id}/status/stream")
+async def stream_document_status(
+    doc_id: str,
+    request: Request,
+    user: User = Depends(get_current_user_or_api_key),
+) -> StreamingResponse:
+    """SSE endpoint that pushes document status changes until ready/failed."""
+
+    async def event_stream():
+        # Establish the connection immediately (SSE comment frame).
+        yield ": connected\n\n"
+
+        last_status: str | None = None
+        poll_interval_s = 1.0
+        max_wait_s = 2 * 60 * 60  # 2 hours (aligns with worker job timeout)
+        elapsed_s = 0.0
+
+        while elapsed_s < max_wait_s:
+            if await request.is_disconnected():
+                break
+
+            async with AsyncSessionLocal() as s2:
+                stmt = select(Document).where(
+                    Document.id == doc_id, Document.user_id == user.id
+                )
+                row = (await s2.execute(stmt)).scalar_one_or_none()
+
+            if row is None:
+                yield sse_encode({"error": "Document not found"})
+                yield SSE_TERMINATOR
+                return
+
+            current_status = str(row.status or "")
+            if current_status != last_status:
+                yield sse_encode(
+                    {
+                        "status": current_status,
+                        "chunks": int(row.chunks or 0),
+                        "page_count": row.page_count,
+                        "char_count": row.char_count,
+                        "error_message": row.error_message,
+                        "indexed_chunks": int(row.indexed_chunks or 0),
+                        "total_chunks": row.total_chunks,
+                    }
+                )
+                last_status = current_status
+
+            if current_status in ("ready", "failed"):
+                yield SSE_TERMINATOR
+                return
+
+            await asyncio.sleep(poll_interval_s)
+            elapsed_s += poll_interval_s
+
+        # Timed out (client can reconnect if desired)
+        yield sse_encode({"error": "Status stream timed out"})
+        yield SSE_TERMINATOR
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers=headers,
     )
 
 
@@ -204,7 +384,18 @@ async def delete_document(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
 
+    file_size = 0
+    path = pdf_path(user.id.hex, doc_id)
+    if path.exists():
+        try:
+            file_size = path.stat().st_size
+        except OSError:
+            file_size = 0
+
     await session.delete(document)
+    decrement_document_count(user)
+    if file_size:
+        decrement_storage(user, file_size)
     await session.commit()
     delete_index(user.id.hex, doc_id)
     return Response(status_code=204)
@@ -215,6 +406,14 @@ async def stats(
     user: User = Depends(get_current_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> StatsOut:
+    if user.quota_reset_at is not None:
+        now = datetime.now(timezone.utc)
+        if (now - user.quota_reset_at).days >= 30:
+            user.monthly_requests = 0
+            user.quota_reset_at = now
+            await session.commit()
+            await session.refresh(user)
+
     totals = (
         await session.execute(
             select(
@@ -239,7 +438,21 @@ async def stats(
         except OSError:
             continue
 
-    return StatsOut(documents=doc_count, chunks=chunk_total, bytes=total_bytes)
+    tier = effective_tier(user)
+    limits = get_tier_limits(tier)
+
+    return StatsOut(
+        documents=doc_count,
+        chunks=chunk_total,
+        bytes=total_bytes,
+        tier=tier,
+        requests_used=user.monthly_requests,
+        request_limit=limits["requests_per_period"],
+        document_limit=limits["max_documents"],
+        storage_limit_bytes=limits["max_storage_bytes"],
+        max_upload_bytes=limits["max_upload_bytes"],
+        quota_reset_at=user.quota_reset_at,
+    )
 
 
 # ---------- Conversations ----------
@@ -314,7 +527,7 @@ async def create_conversation(
     if payload.doc_id:
         owned = (
             await session.execute(
-                select(Document.id).where(
+                select(Document).where(
                     Document.id == payload.doc_id,
                     Document.user_id == user.id,
                 )
@@ -322,6 +535,11 @@ async def create_conversation(
         ).scalar_one_or_none()
         if owned is None:
             raise HTTPException(status_code=404, detail="Document not found.")
+        if owned.status != "ready":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Document is {owned.status}. Wait until indexing is ready.",
+            )
 
     conv = Conversation(
         id=uuid.uuid4().hex,
@@ -391,6 +609,11 @@ async def create_share(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> ShareOut:
+    limit_share(user.id.hex)
+    now = datetime.now(timezone.utc)
+    expires_at = None
+    if payload.ttl_hours:
+        expires_at = now + timedelta(hours=payload.ttl_hours)
     share_id = uuid.uuid4().hex
     record = SharedAnswer(
         id=share_id,
@@ -398,10 +621,43 @@ async def create_share(
         question=payload.question.strip(),
         answer=payload.answer,
         sources=[s.model_dump() for s in payload.sources],
+        expires_at=expires_at,
     )
     session.add(record)
     await session.commit()
     return ShareOut(id=share_id)
+
+
+@router.get("/share", response_model=list[ShareListItem])
+async def list_shares(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> list[ShareListItem]:
+    stmt = (
+        select(SharedAnswer)
+        .where(SharedAnswer.user_id == user.id)
+        .order_by(SharedAnswer.created_at.desc())
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [ShareListItem.model_validate(r) for r in rows]
+
+
+@router.post("/share/{share_id}/revoke", status_code=204, response_class=Response)
+async def revoke_share(
+    share_id: str,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> Response:
+    stmt = select(SharedAnswer).where(
+        SharedAnswer.id == share_id, SharedAnswer.user_id == user.id
+    )
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Shared answer not found.")
+    if row.revoked_at is None:
+        row.revoked_at = datetime.now(timezone.utc)
+        await session.commit()
+    return Response(status_code=204)
 
 
 @router.get("/shared/{share_id}", response_model=SharedAnswerPublic)
@@ -414,6 +670,11 @@ async def get_shared(
     record = (await session.execute(stmt)).scalar_one_or_none()
     if record is None:
         raise HTTPException(status_code=404, detail="Shared answer not found.")
+    now = datetime.now(timezone.utc)
+    if record.revoked_at is not None:
+        raise HTTPException(status_code=410, detail="This shared answer was revoked.")
+    if record.expires_at is not None and record.expires_at <= now:
+        raise HTTPException(status_code=410, detail="This shared answer has expired.")
     return SharedAnswerPublic.model_validate(record)
 
 
@@ -445,6 +706,7 @@ async def create_brief(
     session: AsyncSession = Depends(get_async_session),
 ) -> BriefOut:
     """Generate a structured executive brief from chat + RAG on the conv scope."""
+    limit_brief(user.id.hex)
     conv = await _conversation_with_messages(
         payload.conversation_id, user, session
     )
@@ -453,7 +715,7 @@ async def create_brief(
     if conv.doc_id:
         owned = (
             await session.execute(
-                select(Document.id).where(
+                select(Document).where(
                     Document.id == conv.doc_id, Document.user_id == user.id
                 )
             )
@@ -463,12 +725,20 @@ async def create_brief(
                 status_code=410,
                 detail="The document for this conversation is gone.",
             )
-        single_doc_id = owned
+        if owned.status != "ready":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Document is {owned.status}. Wait until indexing is ready.",
+            )
+        single_doc_id = owned.id
     else:
         doc_ids_for_global = list(
             (
                 await session.execute(
-                    select(Document.id).where(Document.user_id == user.id)
+                    select(Document.id).where(
+                        Document.user_id == user.id,
+                        Document.status == "ready",
+                    )
                 )
             ).scalars().all()
         )
@@ -550,6 +820,436 @@ async def get_brief_shared(
     )
 
 
+# ---------- Billing ----------
+
+
+def _billing_status_for_user(user: User) -> BillingStatus:
+    now = datetime.now(timezone.utc)
+    end = user.subscription_end
+    is_active = (
+        user.subscription_tier == "pro"
+        and end is not None
+        and end > now
+        and user.subscription_status in {"active", "cancel_at_period_end"}
+    )
+    if is_active:
+        return BillingStatus(
+            tier="pro",
+            subscription_status=user.subscription_status,
+            subscription_end=end,
+            cancel_at_period_end=user.subscription_status == "cancel_at_period_end",
+        )
+    if user.subscription_tier == "pro" and end is not None and end <= now:
+        return BillingStatus(
+            tier="free",
+            subscription_status="expired",
+            subscription_end=end,
+        )
+    return BillingStatus(
+        tier=user.subscription_tier,
+        subscription_status=user.subscription_status,
+        subscription_end=end,
+        cancel_at_period_end=user.subscription_status == "cancel_at_period_end",
+    )
+
+
+async def _expire_subscription_if_needed(user: User, session: AsyncSession) -> None:
+    now = datetime.now(timezone.utc)
+    if (
+        user.subscription_tier == "pro"
+        and user.subscription_end is not None
+        and user.subscription_end <= now
+    ):
+        user.subscription_tier = "free"
+        user.subscription_status = "expired"
+        await session.commit()
+        await session.refresh(user)
+
+
+async def _upsert_billing_payment(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    payment_link_id: str | None,
+    payment_id: str | None,
+    status: str,
+    amount: int = RAZORPAY_PLAN_AMOUNT_PAISA,
+    currency: str = RAZORPAY_PLAN_CURRENCY,
+    period_start: datetime | None = None,
+    period_end: datetime | None = None,
+    raw_event: dict | None = None,
+) -> BillingPayment:
+    row: BillingPayment | None = None
+    if payment_id:
+        row = (
+            await session.execute(
+                select(BillingPayment).where(BillingPayment.payment_id == payment_id)
+            )
+        ).scalar_one_or_none()
+    if row is None and payment_link_id:
+        row = (
+            await session.execute(
+                select(BillingPayment).where(
+                    BillingPayment.payment_link_id == payment_link_id
+                )
+            )
+        ).scalar_one_or_none()
+    if row is None:
+        row = BillingPayment(
+            id=uuid.uuid4().hex,
+            user_id=user_id,
+            payment_link_id=payment_link_id,
+            payment_id=payment_id,
+            status=status,
+            amount=amount,
+            currency=currency,
+            period_start=period_start,
+            period_end=period_end,
+            raw_event=raw_event,
+        )
+        session.add(row)
+    else:
+        if payment_link_id:
+            row.payment_link_id = payment_link_id
+        if payment_id:
+            row.payment_id = payment_id
+        row.status = status
+        row.amount = amount
+        row.currency = currency
+        if period_start is not None and row.period_start is None:
+            row.period_start = period_start
+        if period_end is not None and row.period_end is None:
+            row.period_end = period_end
+        if raw_event is not None:
+            row.raw_event = raw_event
+    return row
+
+
+@router.get("/billing/status", response_model=BillingStatus)
+async def billing_status(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> BillingStatus:
+    await _expire_subscription_if_needed(user, session)
+    return _billing_status_for_user(user)
+
+
+@router.get("/billing/payments", response_model=list[BillingPaymentOut])
+async def billing_payments(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> list[BillingPaymentOut]:
+    stmt = (
+        select(BillingPayment)
+        .where(BillingPayment.user_id == user.id)
+        .order_by(BillingPayment.created_at.desc())
+        .limit(20)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [BillingPaymentOut.model_validate(row) for row in rows]
+
+
+@router.post("/billing/checkout", response_model=CheckoutUrl)
+async def billing_checkout(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> CheckoutUrl:
+    await _expire_subscription_if_needed(user, session)
+    if _billing_status_for_user(user).tier == "pro":
+        raise HTTPException(status_code=400, detail="Your Pro plan is already active.")
+
+    pending = (
+        await session.execute(
+            select(BillingPayment)
+            .where(
+                BillingPayment.user_id == user.id,
+                BillingPayment.status.in_(("created", "issued")),
+                BillingPayment.payment_link_id.is_not(None),
+            )
+            .order_by(BillingPayment.created_at.desc())
+        )
+    ).scalars().first()
+    pending_url = (pending.raw_event or {}).get("short_url") if pending else None
+    if isinstance(pending_url, str) and pending_url:
+        return CheckoutUrl(url=pending_url)
+
+    try:
+        url, payment_link_id, payment_link = await create_checkout_session(user)
+        await _upsert_billing_payment(
+            session,
+            user_id=user.id,
+            payment_link_id=payment_link_id,
+            payment_id=None,
+            status="created",
+            raw_event=payment_link,
+        )
+        await session.commit()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Razorpay checkout creation failed for user=%s", user.id)
+        raise HTTPException(
+            status_code=502,
+            detail="Billing provider error while creating checkout.",
+        )
+    return CheckoutUrl(url=url)
+
+
+@router.post("/billing/portal", response_model=PortalUrl)
+async def billing_portal(
+    user: User = Depends(current_active_user),
+) -> PortalUrl:
+    try:
+        url = await create_portal_session(user)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Razorpay portal action failed for user=%s", user.id)
+        raise HTTPException(
+            status_code=400,
+            detail="Razorpay portal is unavailable in this build.",
+        )
+    return PortalUrl(url=url)
+
+
+@router.post("/billing/cancel", response_model=BillingStatus)
+async def billing_cancel(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> BillingStatus:
+    await _expire_subscription_if_needed(user, session)
+    pending_rows = (
+        await session.execute(
+            select(BillingPayment).where(
+                BillingPayment.user_id == user.id,
+                BillingPayment.status.in_(("created", "issued")),
+                BillingPayment.payment_link_id.is_not(None),
+            )
+        )
+    ).scalars().all()
+    for row in pending_rows:
+        try:
+            result = await asyncio.to_thread(cancel_payment_link, row.payment_link_id)
+            row.status = "cancelled"
+            row.raw_event = result
+        except ValueError:
+            logger.warning(
+                "Could not cancel Razorpay payment link id=%s for user=%s",
+                row.payment_link_id,
+                user.id,
+            )
+
+    status = _billing_status_for_user(user)
+    if status.tier == "pro":
+        user.subscription_status = "cancel_at_period_end"
+    else:
+        user.subscription_status = "canceled"
+        user.subscription_tier = "free"
+        user.subscription_end = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(user)
+    return _billing_status_for_user(user)
+
+
+@router.post("/billing/confirm", response_model=BillingStatus)
+async def billing_confirm(
+    body: BillingConfirmRequest,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> BillingStatus:
+    """Activate Pro after Razorpay redirects back with razorpay_payment_id (no webhook required)."""
+    payment_id = body.razorpay_payment_id.strip()
+    try:
+        status, period_end, payment = await asyncio.to_thread(
+            confirm_razorpay_payment_upgrade,
+            user.id,
+            payment_id,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    payment_link_id = payment.get("payment_link_id")
+    now = datetime.now(timezone.utc)
+    payment_row = await _upsert_billing_payment(
+        session,
+        user_id=user.id,
+        payment_link_id=str(payment_link_id) if payment_link_id else None,
+        payment_id=payment_id,
+        status=str(payment.get("status") or status).lower(),
+        amount=int(payment.get("amount") or RAZORPAY_PLAN_AMOUNT_PAISA),
+        currency=str(payment.get("currency") or RAZORPAY_PLAN_CURRENCY).upper(),
+        period_start=now,
+        period_end=period_end,
+        raw_event=payment,
+    )
+    user.subscription_tier = "pro"
+    user.subscription_status = status
+    user.subscription_end = payment_row.period_end or period_end
+    await session.commit()
+    await session.refresh(user)
+    return _billing_status_for_user(user)
+
+
+@router.post("/billing/webhook", status_code=204, response_class=Response)
+async def stripe_webhook(
+    request: Request,
+    razorpay_signature: str | None = Header(
+        default=None, alias="X-Razorpay-Signature"
+    ),
+    session: AsyncSession = Depends(get_async_session),
+) -> Response:
+    sig = (razorpay_signature or "").strip()
+    if not sig:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing X-Razorpay-Signature header.",
+        )
+    payload = await request.body()
+    try:
+        event = await handle_webhook(payload, sig)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Razorpay webhook parse failed")
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid webhook payload/signature.",
+        )
+    event_type = event["type"]
+    data = event["data"]
+    logger.info("Razorpay webhook received type=%s", event_type)
+
+    if event_type in WEBHOOK_EVENTS_ACTIVATE_PRO:
+        notes = merged_notes_from_webhook_body(data)
+        user_id = notes.get("user_id")
+        if user_id:
+            try:
+                uid = uuid.UUID(user_id)
+            except ValueError:
+                uid = None
+            row = await session.get(User, uid) if uid else None
+            if row is not None:
+                status, period_end = subscription_fields_from_event(data)
+                payment_fields = payment_fields_from_event(data)
+                now = datetime.now(timezone.utc)
+                payment_row = await _upsert_billing_payment(
+                    session,
+                    user_id=row.id,
+                    payment_link_id=payment_fields["payment_link_id"],  # type: ignore[arg-type]
+                    payment_id=payment_fields["payment_id"],  # type: ignore[arg-type]
+                    status=str(payment_fields["status"]),
+                    amount=int(payment_fields["amount"]),
+                    currency=str(payment_fields["currency"]),
+                    period_start=now,
+                    period_end=period_end,
+                    raw_event=data,
+                )
+                row.subscription_tier = "pro"
+                row.subscription_status = status
+                row.subscription_end = payment_row.period_end or period_end
+                await session.commit()
+                logger.info(
+                    "Billing upgraded user=%s status=%s until=%s",
+                    row.id,
+                    row.subscription_status,
+                    row.subscription_end,
+                )
+            else:
+                logger.warning(
+                    "Razorpay webhook could not map user_id from notes: %s",
+                    user_id,
+                )
+        else:
+            logger.warning("Razorpay webhook missing notes.user_id for type=%s", event_type)
+
+    elif event_type in WEBHOOK_EVENTS_MARK_FAILED:
+        notes = merged_notes_from_webhook_body(data)
+        user_id = notes.get("user_id")
+        payment_fields = payment_fields_from_event(data)
+        if user_id:
+            try:
+                uid = uuid.UUID(user_id)
+            except ValueError:
+                uid = None
+            row = await session.get(User, uid) if uid else None
+            if row is not None:
+                status = failed_status_from_event(event_type)
+                await _upsert_billing_payment(
+                    session,
+                    user_id=row.id,
+                    payment_link_id=payment_fields["payment_link_id"],  # type: ignore[arg-type]
+                    payment_id=payment_fields["payment_id"],  # type: ignore[arg-type]
+                    status=status,
+                    amount=int(payment_fields["amount"]),
+                    currency=str(payment_fields["currency"]),
+                    raw_event=data,
+                )
+                if row.subscription_tier != "pro":
+                    row.subscription_status = status
+                await session.commit()
+                logger.info(
+                    "Billing event recorded user=%s event=%s status=%s",
+                    row.id,
+                    event_type,
+                    status,
+                )
+        else:
+            logger.warning("Razorpay webhook missing notes.user_id for type=%s", event_type)
+
+    else:
+        logger.info(
+            "Razorpay webhook ignored for billing (event=%s). "
+            "Enable these events in the Razorpay dashboard and retry: %s",
+            event_type,
+            ", ".join(sorted(WEBHOOK_EVENTS_ACTIVATE_PRO)),
+        )
+
+    return Response(status_code=204)
+
+
+# ---------- Account ----------
+
+
+@router.get("/account/me", response_model=UserRead)
+async def account_me(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> User:
+    if user.email.lower() in ADMIN_EMAILS and not user.is_superuser:
+        user.is_superuser = True
+        await session.commit()
+        await session.refresh(user)
+    return user
+
+
+@router.delete("/account", status_code=204, response_class=Response)
+async def delete_account(
+    payload: AccountDeleteRequest,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> Response:
+    if payload.confirmation.strip().lower() != "delete my account":
+        raise HTTPException(
+            status_code=400,
+            detail='Confirmation must be exactly "delete my account".',
+        )
+
+    await session.delete(user)
+    await session.commit()
+    return Response(status_code=204)
+
+
 # ---------- Chat ----------
 
 
@@ -559,6 +1259,7 @@ async def chat(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> StreamingResponse:
+    limit_chat(user.id.hex)
     await check_request_quota(user, session)
     increment_request_count(user)
     await session.commit()
@@ -570,7 +1271,7 @@ async def chat(
     if conv.doc_id:
         owned = (
             await session.execute(
-                select(Document.id).where(
+                select(Document).where(
                     Document.id == conv.doc_id, Document.user_id == user.id
                 )
             )
@@ -580,9 +1281,17 @@ async def chat(
                 status_code=410,
                 detail="The document for this conversation is gone.",
             )
-        single_doc_id = owned
+        if owned.status != "ready":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Document is {owned.status}. Wait until indexing is ready.",
+            )
+        single_doc_id = owned.id
     else:
-        stmt = select(Document.id).where(Document.user_id == user.id)
+        stmt = select(Document.id).where(
+            Document.user_id == user.id,
+            Document.status == "ready",
+        )
         doc_ids_for_global = list((await session.execute(stmt)).scalars().all())
         if not doc_ids_for_global:
             raise HTTPException(
@@ -673,6 +1382,7 @@ async def chat(
         content_parts: list[str] = []
         token_count = 0
         sources_payload: list[dict] = []
+        stream_error: str | None = None
         started_at = time.perf_counter()
 
         try:
@@ -682,6 +1392,8 @@ async def chat(
                 doc_id=single_doc_id,
                 doc_ids_for_global=doc_ids_for_global,
             ):
+                if "error" in ev and ev["error"]:
+                    stream_error = str(ev["error"])
                 if "sources" in ev:
                     sources_payload = ev["sources"]
                 elif "token" in ev:
@@ -691,18 +1403,25 @@ async def chat(
         finally:
             duration_ms = int((time.perf_counter() - started_at) * 1000)
             content = "".join(content_parts)
-            # Only persist an assistant row if the stream actually produced
-            # content or a sources payload. Empty events = nothing worth storing.
-            if content or sources_payload:
+            # Persist assistant row for normal replies, or for terminal errors
+            # only (e.g. no RAG hits) so the UI does not drop the message on refetch.
+            error_only = (
+                bool(stream_error)
+                and not content
+                and not sources_payload
+            )
+            should_save = bool(content or sources_payload) or error_only
+            if should_save:
                 try:
                     async with AsyncSessionLocal() as s2:
                         ai_msg = ChatMessage(
                             id=uuid.uuid4().hex,
                             conversation_id=conv_id,
                             role="ai",
-                            content=content,
+                            content=stream_error if error_only else content,
+                            is_error=error_only,
                             sources=sources_payload or None,
-                            token_count=token_count,
+                            token_count=None if error_only else token_count,
                             duration_ms=duration_ms,
                         )
                         s2.add(ai_msg)

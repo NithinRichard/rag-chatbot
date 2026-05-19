@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +18,14 @@ from .models_db import (
     User,
     UserActivity,
 )
-from .schemas import AdminStatsOut, PaginatedUsersOut, UserDetailOut, UserListItem
+from .schemas import (
+    AdminFailedDocumentOut,
+    AdminStatsOut,
+    AdminUserUpdate,
+    PaginatedUsersOut,
+    UserDetailOut,
+    UserListItem,
+)
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -89,8 +96,12 @@ async def list_users(
             is_superuser=u.is_superuser,
             created_at=u.created_at,
             request_count=u.request_count,
+            monthly_requests=u.monthly_requests,
             document_count=u.document_count,
+            storage_bytes=u.storage_bytes,
             subscription_tier=u.subscription_tier,
+            subscription_status=u.subscription_status,
+            subscription_end=u.subscription_end,
         )
         for u in rows
     ]
@@ -107,7 +118,6 @@ async def get_user_detail(
 ) -> UserDetailOut:
     target = (await session.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
     if target is None:
-        from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="User not found")
 
     docs = (
@@ -132,9 +142,25 @@ async def get_user_detail(
         is_superuser=target.is_superuser,
         created_at=target.created_at,
         request_count=target.request_count,
+        monthly_requests=target.monthly_requests,
         document_count=target.document_count,
+        storage_bytes=target.storage_bytes,
         subscription_tier=target.subscription_tier,
-        documents=[{"id": d.id, "filename": d.filename, "chunks": d.chunks, "created_at": d.created_at} for d in docs],
+        subscription_status=target.subscription_status,
+        subscription_end=target.subscription_end,
+        documents=[
+            {
+                "id": d.id,
+                "filename": d.filename,
+                "chunks": d.chunks,
+                "status": d.status,
+                "error_message": d.error_message,
+                "page_count": d.page_count,
+                "char_count": d.char_count,
+                "created_at": d.created_at,
+            }
+            for d in docs
+        ],
         recent_activity=[
             {
                 "id": a.id,
@@ -147,6 +173,39 @@ async def get_user_detail(
     )
 
 
+@router.patch("/users/{target_user_id}", response_model=UserListItem)
+async def update_user(
+    target_user_id: uuid.UUID,
+    payload: AdminUserUpdate,
+    user: User = Depends(require_superuser),
+    session: AsyncSession = Depends(get_async_session),
+) -> UserListItem:
+    target = (await session.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if payload.is_active is not None:
+        target.is_active = payload.is_active
+    if payload.is_superuser is not None:
+        if target.id == user.id and not payload.is_superuser:
+            raise HTTPException(status_code=400, detail="You cannot remove your own admin access.")
+        target.is_superuser = payload.is_superuser
+    if payload.subscription_tier is not None:
+        target.subscription_tier = payload.subscription_tier
+        if payload.subscription_tier == "pro":
+            target.subscription_status = payload.subscription_status or "active"
+            target.subscription_end = datetime.now(timezone.utc) + timedelta(days=30)
+        else:
+            target.subscription_status = payload.subscription_status or "inactive"
+            target.subscription_end = None
+    elif payload.subscription_status is not None:
+        target.subscription_status = payload.subscription_status
+
+    await session.commit()
+    await session.refresh(target)
+    return UserListItem.model_validate(target)
+
+
 @router.post("/users/{target_user_id}/make-superuser")
 async def make_superuser(
     target_user_id: uuid.UUID,
@@ -155,8 +214,39 @@ async def make_superuser(
 ) -> dict:
     target = (await session.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
     if target is None:
-        from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="User not found")
     target.is_superuser = True
     await session.commit()
     return {"ok": True}
+
+
+@router.get("/documents/failed", response_model=list[AdminFailedDocumentOut])
+async def list_failed_documents(
+    limit: int = Query(50, ge=1, le=200),
+    user: User = Depends(require_superuser),
+    session: AsyncSession = Depends(get_async_session),
+) -> list[AdminFailedDocumentOut]:
+    rows = (
+        await session.execute(
+            select(Document, User.email)
+            .join(User, User.id == Document.user_id)
+            .where(Document.status == "failed")
+            .order_by(Document.created_at.desc())
+            .limit(limit)
+        )
+    ).all()
+    return [
+        AdminFailedDocumentOut(
+            id=doc.id,
+            user_id=doc.user_id,
+            user_email=email,
+            filename=doc.filename,
+            status=doc.status,
+            error_message=doc.error_message,
+            page_count=doc.page_count,
+            char_count=doc.char_count,
+            total_chunks=doc.total_chunks,
+            created_at=doc.created_at,
+        )
+        for doc, email in rows
+    ]

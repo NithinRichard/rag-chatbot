@@ -38,8 +38,18 @@ data/*
 .vscode/
 .idea/
 .qodo/
+.claude/
 *.swp
 *.swo
+
+# ---------- Test artifacts ----------
+frontend/playwright-report/
+frontend/test-results/
+playwright-report/
+test-results/
+
+# ---------- Generated demo / output ----------
+output/
 
 # ---------- OS ----------
 .DS_Store

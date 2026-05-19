@@ -1,13 +1,13 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: ai-doc-search-postgres
     environment:
       POSTGRES_USER: rag
       POSTGRES_PASSWORD: rag
       POSTGRES_DB: rag
     volumes:
-      - pg-data:/var/lib/postgresql/data
+      - pg-data:/var/postgres/data
     ports:
       - "5432:5432"
     restart: unless-stopped
@@ -18,6 +18,19 @@ services:
       retries: 5
       start_period: 10s
 
+  redis:
+    image: redis:7-alpine
+    container_name: ai-doc-search-redis
+    ports:
+      - "6380:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
   backend:
     build:
       context: ./backend
@@ -27,6 +40,8 @@ services:
     environment:
       DATA_DIR: /app/data
       DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
+      REDIS_URL: redis://redis:6379/0
+      INDEXING_QUEUE_NAME: document-indexing
       CORS_ORIGINS: "http://localhost:8080,http://localhost:5173,http://localhost:3000"
       LOG_LEVEL: INFO
     volumes:
@@ -37,12 +52,47 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health"]
       interval: 30s
       timeout: 5s
-      retries: 3
-      start_period: 20s
+      retries: 5
+      start_period: 120s
+
+  worker:
+    build:
+      context: ./backend
+    container_name: ai-doc-search-worker
+    env_file:
+      - ./backend/.env
+    environment:
+      DATA_DIR: /app/data
+      DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
+      REDIS_URL: redis://redis:6379/0
+      INDEXING_QUEUE_NAME: document-indexing
+      LOG_LEVEL: INFO
+      # Allow fastembed/numpy to use all available threads for BLAS ops
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      TOKENIZERS_PARALLELISM: "false"
+      # Larger batch = fewer model forward passes = faster embedding
+      EMBED_BATCH_SIZE: "128"
+      CHUNK_SIZE: "800"
+      CHUNK_OVERLAP: "100"
+    # Removed CPU limit — embedding is CPU-bound; throttling it was the main bottleneck.
+    # Set a memory limit appropriate for your machine (e.g. 2g for large PDFs).
+    volumes:
+      - faiss-data:/app/data
+    command: ["python", "worker_entrypoint.py"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   frontend:
     build:
@@ -51,6 +101,8 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+      worker:
+        condition: service_started
     ports:
       - "8080:80"
     restart: unless-stopped

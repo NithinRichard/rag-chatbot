@@ -30,10 +30,12 @@ function uid(): string {
 }
 
 function fromStored(m: StoredMessage): Message {
+  const isErr = Boolean(m.is_error && m.role === "ai");
   return {
     id: m.id,
     role: m.role,
-    content: m.content,
+    content: isErr ? "" : m.content,
+    error: isErr ? m.content : undefined,
     sources: m.sources ?? undefined,
     tokenCount: m.token_count ?? undefined,
     durationMsFromServer: m.duration_ms ?? undefined,
@@ -164,6 +166,7 @@ export function useChat({
           onToken: (tok) =>
             updateLast((prev) => ({
               ...prev,
+              error: undefined,
               content: prev.content + tok,
               tokenCount: (prev.tokenCount ?? 0) + 1,
             })),

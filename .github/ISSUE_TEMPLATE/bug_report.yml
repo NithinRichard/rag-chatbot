@@ -1,0 +1,95 @@
+name: Bug report
+description: Report a reproducible bug or regression.
+title: "[Bug] "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug report.
+        Please fill in as much of the form as you can — the more detail, the faster we can fix it.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: One-sentence description of what's broken.
+      placeholder: "Uploading a 200-page PDF stalls indefinitely at 'processing'."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal, ordered steps. Include exact CLI commands or UI actions.
+      placeholder: |
+        1. `docker compose up -d --build`
+        2. Sign up at http://localhost:8080/signup
+        3. Upload `large.pdf` (200 pages, 18 MB)
+        4. Watch the status — it stays on "processing" for 30+ minutes
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      placeholder: Document moves to "ready" within a few minutes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      placeholder: Status stays at "processing" forever; worker logs show no progress after page 12.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: llm-provider
+    attributes:
+      label: LLM provider
+      options:
+        - groq
+        - ollama
+        - other / not applicable
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `git rev-parse --short HEAD` or the release tag you're on.
+      placeholder: "abc1234 (main)"
+
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Docker version, OS, browser, etc.
+      placeholder: |
+        - OS: Ubuntu 24.04 / macOS 14.5 / Windows 11
+        - Docker: 27.0.3
+        - Browser: Chrome 126
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        Run `docker compose logs --tail=200 backend worker` and paste only the
+        relevant lines. **Redact API keys and emails.**
+      render: shell
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Pre-flight
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I am on the latest `main` (or an officially released tag).
+          required: true

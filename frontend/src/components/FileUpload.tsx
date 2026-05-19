@@ -1,10 +1,7 @@
 import { useCallback, useState } from "react";
 import { Loader2, Upload } from "lucide-react";
-import { useUploadMutation } from "../lib/queries";
+import { useStats, useUploadMutation } from "../lib/queries";
 import { useToast } from "../lib/toast";
-
-const MAX_FILE_MB = 25;
-const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
 
 interface FileUploadProps {
   onUploaded: (docId: string) => void;
@@ -13,7 +10,10 @@ interface FileUploadProps {
 export function FileUpload({ onUploaded }: FileUploadProps) {
   const [isDragging, setIsDragging] = useState(false);
   const mutation = useUploadMutation();
+  const { data: stats } = useStats();
   const toast = useToast();
+  const maxFileBytes = stats?.max_upload_bytes ?? 25 * 1024 * 1024;
+  const maxFileLabel = formatBytes(maxFileBytes);
 
   const handleFiles = useCallback(
     async (files: FileList | null) => {
@@ -24,10 +24,10 @@ export function FileUpload({ onUploaded }: FileUploadProps) {
         toast.error("Unsupported file", `${file.name} isn't a PDF.`);
         return;
       }
-      if (file.size > MAX_FILE_BYTES) {
+      if (file.size > maxFileBytes) {
         toast.error(
           "File too large",
-          `${file.name} exceeds the ${MAX_FILE_MB} MB limit.`
+          `${file.name} exceeds the ${maxFileLabel} limit for your plan.`
         );
         return;
       }
@@ -35,8 +35,8 @@ export function FileUpload({ onUploaded }: FileUploadProps) {
       try {
         const res = await mutation.mutateAsync(file);
         toast.success(
-          "Uploaded",
-          `${res.filename} · ${res.chunks} chunks indexed`
+          "Upload queued",
+          `${res.filename} is indexing in the background.`
         );
         onUploaded(res.doc_id);
       } catch (err) {
@@ -44,7 +44,7 @@ export function FileUpload({ onUploaded }: FileUploadProps) {
         toast.error("Upload failed", msg);
       }
     },
-    [mutation, onUploaded, toast]
+    [maxFileBytes, maxFileLabel, mutation, onUploaded, toast]
   );
 
   return (
@@ -83,7 +83,7 @@ export function FileUpload({ onUploaded }: FileUploadProps) {
           <p className="font-serif text-xs text-[var(--color-ink-muted)] mt-0.5">
             {mutation.isPending
               ? "Extracting text · embedding chunks"
-              : `Drop a file here · up to ${MAX_FILE_MB} MB`}
+              : `Drop a file here · up to ${maxFileLabel}`}
           </p>
         </div>
         <span
@@ -103,4 +103,11 @@ export function FileUpload({ onUploaded }: FileUploadProps) {
       />
     </label>
   );
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(0)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }

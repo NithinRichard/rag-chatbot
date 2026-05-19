@@ -12,12 +12,19 @@ export interface UploadResponse {
   doc_id: string;
   filename: string;
   chunks: number;
+  status: string;
 }
 
 export interface DocumentOut {
   id: string;
   filename: string;
   chunks: number;
+  status: "queued" | "processing" | "ready" | "failed" | string;
+  error_message: string | null;
+  page_count: number | null;
+  char_count: number | null;
+  indexed_chunks: number;
+  total_chunks: number | null;
   created_at: string;
 }
 
@@ -50,6 +57,7 @@ export interface StoredMessage {
   id: string;
   role: "user" | "ai";
   content: string;
+  is_error?: boolean;
   sources: ChatSource[] | null;
   token_count: number | null;
   duration_ms: number | null;
@@ -123,7 +131,7 @@ export async function apiRegister(email: string, password: string): Promise<User
 }
 
 export async function apiMe(token: string): Promise<User> {
-  const res = await fetch(`${API_BASE}/users/me`, { headers: authHeader(token) });
+  const res = await fetch(`${API_BASE}/account/me`, { headers: authHeader(token) });
   return handle<User>(res);
 }
 
@@ -172,6 +180,13 @@ export interface StatsOut {
   documents: number;
   chunks: number;
   bytes: number;
+  tier: string;
+  requests_used: number;
+  request_limit: number;
+  document_limit: number;
+  storage_limit_bytes: number;
+  max_upload_bytes: number;
+  quota_reset_at: string | null;
 }
 
 export interface ApiKeyListItem {
@@ -192,6 +207,14 @@ export interface ApiKeyCreateResponse {
 
 export interface ShareOut {
   id: string;
+}
+
+export interface ShareListItem {
+  id: string;
+  question: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
 }
 
 export interface SharedAnswerPublic {
@@ -237,7 +260,12 @@ export async function revokeApiKey(token: string, keyId: string): Promise<void> 
 
 export async function createShare(
   token: string,
-  body: { question: string; answer: string; sources: ChatSource[] }
+  body: {
+    question: string;
+    answer: string;
+    sources: ChatSource[];
+    ttl_hours?: number | null;
+  }
 ): Promise<ShareOut> {
   const res = await fetch(`${API_BASE}/share`, {
     method: "POST",
@@ -245,6 +273,22 @@ export async function createShare(
     body: JSON.stringify(body),
   });
   return handle<ShareOut>(res);
+}
+
+export async function listShares(token: string): Promise<ShareListItem[]> {
+  const res = await fetch(`${API_BASE}/share`, { headers: authHeader(token) });
+  return handle<ShareListItem[]>(res);
+}
+
+export async function revokeShare(token: string, shareId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/share/${encodeURIComponent(shareId)}/revoke`, {
+    method: "POST",
+    headers: authHeader(token),
+  });
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Revoke share failed (${res.status})`);
+  }
 }
 
 export async function getSharedAnswer(
@@ -428,6 +472,181 @@ export async function getPublicBrief(briefId: string): Promise<BriefPublic> {
     `${API_BASE}/briefs/share/${encodeURIComponent(briefId)}`
   );
   return handle<BriefPublic>(res);
+}
+
+export interface BillingStatus {
+  tier: string;
+  subscription_status: string;
+  subscription_end: string | null;
+  cancel_at_period_end: boolean;
+}
+
+export interface BillingPayment {
+  id: string;
+  provider: string;
+  payment_link_id: string | null;
+  payment_id: string | null;
+  status: string;
+  amount: number;
+  currency: string;
+  period_start: string | null;
+  period_end: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RedirectUrl {
+  url: string;
+}
+
+export interface AdminStats {
+  daily_active_users: number;
+  total_users: number;
+  total_documents: number;
+  total_requests_today: number;
+  total_storage_bytes: number;
+}
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  is_active: boolean;
+  is_superuser: boolean;
+  created_at: string;
+  request_count: number;
+  monthly_requests: number;
+  document_count: number;
+  storage_bytes: number;
+  subscription_tier: string;
+  subscription_status: string;
+  subscription_end: string | null;
+}
+
+export interface AdminUsersPage {
+  users: AdminUser[];
+  total: number;
+  page: number;
+  pages: number;
+}
+
+export interface AdminFailedDocument {
+  id: string;
+  user_id: string;
+  user_email: string | null;
+  filename: string;
+  status: string;
+  error_message: string | null;
+  page_count: number | null;
+  char_count: number | null;
+  total_chunks: number | null;
+  created_at: string;
+}
+
+export async function getBillingStatus(token: string): Promise<BillingStatus> {
+  const res = await fetch(`${API_BASE}/billing/status`, {
+    headers: authHeader(token),
+  });
+  return handle<BillingStatus>(res);
+}
+
+export async function listBillingPayments(
+  token: string
+): Promise<BillingPayment[]> {
+  const res = await fetch(`${API_BASE}/billing/payments`, {
+    headers: authHeader(token),
+  });
+  return handle<BillingPayment[]>(res);
+}
+
+export async function createCheckout(token: string): Promise<RedirectUrl> {
+  const res = await fetch(`${API_BASE}/billing/checkout`, {
+    method: "POST",
+    headers: authHeader(token),
+  });
+  return handle<RedirectUrl>(res);
+}
+
+export async function createPortal(token: string): Promise<RedirectUrl> {
+  const res = await fetch(`${API_BASE}/billing/portal`, {
+    method: "POST",
+    headers: authHeader(token),
+  });
+  return handle<RedirectUrl>(res);
+}
+
+export async function cancelBilling(token: string): Promise<BillingStatus> {
+  const res = await fetch(`${API_BASE}/billing/cancel`, {
+    method: "POST",
+    headers: authHeader(token),
+  });
+  return handle<BillingStatus>(res);
+}
+
+export async function confirmBillingPayment(
+  token: string,
+  razorpayPaymentId: string
+): Promise<BillingStatus> {
+  const res = await fetch(`${API_BASE}/billing/confirm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({ razorpay_payment_id: razorpayPaymentId }),
+  });
+  return handle<BillingStatus>(res);
+}
+
+export async function getAdminStats(token: string): Promise<AdminStats> {
+  const res = await fetch(`${API_BASE}/admin/stats`, {
+    headers: authHeader(token),
+  });
+  return handle<AdminStats>(res);
+}
+
+export async function listAdminUsers(
+  token: string,
+  opts?: { page?: number; search?: string }
+): Promise<AdminUsersPage> {
+  const params = new URLSearchParams();
+  params.set("page", String(opts?.page ?? 1));
+  params.set("limit", "20");
+  if (opts?.search?.trim()) params.set("search", opts.search.trim());
+  const res = await fetch(`${API_BASE}/admin/users?${params.toString()}`, {
+    headers: authHeader(token),
+  });
+  return handle<AdminUsersPage>(res);
+}
+
+export async function updateAdminUser(
+  token: string,
+  userId: string,
+  body: Partial<Pick<AdminUser, "is_active" | "is_superuser" | "subscription_tier" | "subscription_status">>
+): Promise<AdminUser> {
+  const res = await fetch(`${API_BASE}/admin/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify(body),
+  });
+  return handle<AdminUser>(res);
+}
+
+export async function listAdminFailedDocuments(
+  token: string
+): Promise<AdminFailedDocument[]> {
+  const res = await fetch(`${API_BASE}/admin/documents/failed`, {
+    headers: authHeader(token),
+  });
+  return handle<AdminFailedDocument[]>(res);
+}
+
+export async function deleteAccount(token: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/account`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({ confirmation: "delete my account" }),
+  });
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Account deletion failed (${res.status})`);
+  }
 }
 
 export async function streamChat(

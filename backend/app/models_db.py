@@ -43,6 +43,11 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
     stripe_customer_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     subscription_status: Mapped[str] = mapped_column(String(20), default="inactive", nullable=False)
     subscription_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
 
     documents: Mapped[list["Document"]] = relationship(
         back_populates="owner",
@@ -50,6 +55,11 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
         lazy="selectin",
     )
     api_keys: Mapped[list["ApiKey"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+    billing_payments: Mapped[list["BillingPayment"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
         lazy="selectin",
@@ -96,6 +106,12 @@ class Document(Base):
     )
     filename: Mapped[str] = mapped_column(String(512), nullable=False)
     chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="ready")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    char_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    indexed_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_chunks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -160,6 +176,7 @@ class ChatMessage(Base):
     )
     role: Mapped[str] = mapped_column(String(8), nullable=False)  # "user" | "ai"
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    is_error: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     sources: Mapped[list | None] = mapped_column(JSON, nullable=True)
     token_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -185,6 +202,12 @@ class SharedAnswer(Base):
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
     sources: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -214,6 +237,48 @@ class Brief(Base):
         server_default=func.now(),
         nullable=False,
     )
+
+
+class BillingPayment(Base):
+    """Ledger of Razorpay payment links and captured payments."""
+
+    __tablename__ = "billing_payments"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(String(20), default="razorpay", nullable=False)
+    payment_link_id: Mapped[str | None] = mapped_column(
+        String(80), unique=True, nullable=True
+    )
+    payment_id: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="created")
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False, default="INR")
+    period_start: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    period_end: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    raw_event: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    owner: Mapped[User] = relationship(back_populates="billing_payments")
 
 
 class AdminStats(Base):

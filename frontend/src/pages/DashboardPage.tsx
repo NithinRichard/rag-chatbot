@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { FileText, LogOut, Menu, Moon, Plus, Settings, Sun, Trash2, X } from "lucide-react";
+import { FileText, LogOut, Menu, Moon, Plus, Settings, ShieldCheck, Sun, Trash2, X } from "lucide-react";
 import { DocumentList } from "../components/DocumentList";
 import { FileUpload } from "../components/FileUpload";
 import { ChatWindow, type ChatWindowHandle } from "../components/ChatWindow";
@@ -72,8 +72,11 @@ export function DashboardPage() {
   }, [scopeDocId, documents]);
 
   const hasAny = (documents?.length ?? 0) > 0;
+  const readyDocuments = documents?.filter((d) => d.status === "ready") ?? [];
   const disabled =
-    !activeConvId && !scopeSearchAll && !selectedDoc && !scopeDocId;
+    !activeConvId &&
+    (!scopeSearchAll || readyDocuments.length === 0) &&
+    (!selectedDoc || selectedDoc.status !== "ready");
 
   // Scope chosen by the UI (URL or active conv)
   const selectDocument = useCallback(
@@ -303,7 +306,11 @@ export function DashboardPage() {
     : scopeSearchAll
       ? `Cross-document · ${documents?.length ?? 0} indexed`
       : selectedDoc
-        ? `${selectedDoc.chunks} chunks indexed`
+        ? selectedDoc.status === "ready"
+          ? `${selectedDoc.chunks} chunks indexed`
+          : selectedDoc.status === "failed"
+            ? selectedDoc.error_message ?? "Indexing failed"
+            : "Indexing in background"
         : hasAny
           ? "Select a document or enable Search all"
           : "Upload a PDF to begin";
@@ -397,6 +404,16 @@ export function DashboardPage() {
           >
             <Settings size={15} strokeWidth={1.5} />
           </Link>
+          {user?.is_superuser && (
+            <Link
+              to="/admin"
+              aria-label="Admin"
+              title="Admin"
+              className="p-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+            >
+              <ShieldCheck size={15} strokeWidth={1.5} />
+            </Link>
+          )}
           <button
             onClick={logout}
             aria-label="Sign out"

@@ -30,6 +30,11 @@ if not JWT_SECRET or JWT_SECRET == "replace-with-a-long-random-string":
     JWT_SECRET = JWT_SECRET or "dev-secret-change-me"
 
 JWT_LIFETIME_SECONDS = int(os.getenv("JWT_LIFETIME_SECONDS", str(7 * 24 * 3600)))
+ADMIN_EMAILS = {
+    email.strip().lower()
+    for email in os.getenv("ADMIN_EMAILS", "").split(",")
+    if email.strip()
+}
 
 
 class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
@@ -102,8 +107,15 @@ async def get_api_key(
     return user
 
 
-def require_superuser(user: User = Depends(current_active_user)) -> User:
+async def require_superuser(
+    user: User = Depends(current_active_user),
+    session: "AsyncSession" = Depends(get_async_session),
+) -> User:
     """Dependency that fails if the current user is not a superuser."""
+    if user.email.lower() in ADMIN_EMAILS and not user.is_superuser:
+        user.is_superuser = True
+        await session.commit()
+        await session.refresh(user)
     if not user.is_superuser:
         raise HTTPException(status_code=403, detail="Superuser access required")
     return user

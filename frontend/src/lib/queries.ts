@@ -1,52 +1,186 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  cancelBilling,
+  confirmBillingPayment,
   createApiKey,
+  createCheckout,
   createConversation,
   deleteConversation,
+  deleteAccount,
   deleteDocument,
+  getBillingStatus,
+  getAdminStats,
   getConversation,
   getStats,
+  listAdminFailedDocuments,
+  listAdminUsers,
+  listBillingPayments,
   listApiKeys,
   listConversations,
   listDocuments,
+  listShares,
   renameConversation,
+  revokeShare,
   revokeApiKey,
   updateDocument,
+  updateAdminUser,
   uploadPdf,
+  type AdminFailedDocument,
+  type AdminStats,
+  type AdminUser,
+  type AdminUsersPage,
   type ApiKeyCreateResponse,
   type ApiKeyListItem,
+  type BillingPayment,
+  type BillingStatus,
   type Conversation,
   type ConversationDetail,
   type DocumentOut,
+  type ShareListItem,
   type StatsOut,
   type UploadResponse,
+  API_BASE,
 } from "./api";
 import { useAuth } from "./auth";
+import { fetchEventSource } from "@microsoft/fetch-event-source";
 
 const DOCS_KEY = ["documents"] as const;
 const STATS_KEY = ["stats"] as const;
 const CONVS_KEY = ["conversations"] as const;
 const API_KEYS_KEY = ["api-keys"] as const;
+const BILLING_KEY = ["billing-status"] as const;
+const BILLING_PAYMENTS_KEY = ["billing-payments"] as const;
+const SHARES_KEY = ["shares"] as const;
+const ADMIN_STATS_KEY = ["admin", "stats"] as const;
+const ADMIN_USERS_KEY = ["admin", "users"] as const;
+const ADMIN_FAILED_DOCS_KEY = ["admin", "failed-documents"] as const;
 const convKey = (id: string) => ["conversation", id] as const;
 
+// ── SSE helper ───────────────────────────────────────────────────────────────
+
+/**
+ * Opens an SSE stream for a single document's processing status.
+ * Returns a cleanup function — call it to abort the stream.
+ *
+ * The backend pushes updates only when status changes, and closes
+ * the stream automatically when status reaches "ready" or "failed".
+ */
+function streamDocumentStatus(
+  token: string,
+  docId: string,
+  onUpdate: (data: Partial<DocumentOut>) => void,
+  onDone: () => void,
+): () => void {
+  const controller = new AbortController();
+  let closed = false;
+
+  const close = () => {
+    if (!closed) {
+      closed = true;
+      controller.abort();
+    }
+  };
+
+  fetchEventSource(`${API_BASE}/documents/${docId}/status/stream`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: controller.signal,
+
+    onmessage(ev) {
+      if (!ev.data || ev.data.startsWith(":")) return; // skip SSE comments
+      try {
+        const payload = JSON.parse(ev.data) as Partial<DocumentOut> & {
+          error?: string;
+        };
+        onUpdate(payload);
+        const status = payload.status;
+        if (status === "ready" || status === "failed") {
+          onDone();
+          close();
+        }
+      } catch {
+        // skip malformed frames
+      }
+    },
+
+    onerror() {
+      onDone();
+      close();
+      throw new Error("SSE closed"); // prevents fetchEventSource auto-retry
+    },
+  });
+
+  return close;
+}
+
+// ── Documents ────────────────────────────────────────────────────────────────
+
+/**
+ * Lists all documents for the current user.
+ * No polling — status updates are pushed via SSE when a file is uploading.
+ * A one-time refetch happens when an SSE stream closes (doc ready/failed).
+ */
 export function useDocuments() {
   const { token } = useAuth();
   return useQuery<DocumentOut[]>({
     queryKey: DOCS_KEY,
     queryFn: () => listDocuments(token!),
     enabled: !!token,
-    staleTime: 10_000,
+    refetchInterval: false, // no polling
+    staleTime: 30_000,
   });
 }
 
 export function useUploadMutation() {
   const { token } = useAuth();
   const qc = useQueryClient();
+
   return useMutation<UploadResponse, Error, File>({
     mutationFn: (file) => uploadPdf(token!, file),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: DOCS_KEY });
+
+    onSuccess: (res) => {
+      // 1. Optimistically insert the new doc as "queued" so the UI updates
+      //    immediately without waiting for a refetch.
+      qc.setQueryData<DocumentOut[]>(DOCS_KEY, (prev) =>
+        prev
+          ? [
+              ...prev,
+              {
+                id: res.doc_id,
+                filename: res.filename,
+                status: "queued" as const,
+                chunks: 0,
+                indexed_chunks: 0,
+                total_chunks: null,
+                page_count: null,
+                char_count: null,
+                error_message: null,
+                created_at: new Date().toISOString(),
+              },
+            ]
+          : prev
+      );
       qc.invalidateQueries({ queryKey: STATS_KEY });
+
+      // 2. Open an SSE stream for this document only.
+      //    The backend pushes status changes; we patch the cache in-place.
+      const cleanup = streamDocumentStatus(
+        token!,
+        res.doc_id,
+
+        // onUpdate — patch only this doc in the cache, no full refetch
+        (data) => {
+          qc.setQueryData<DocumentOut[]>(DOCS_KEY, (prev) =>
+            prev?.map((d) => (d.id === res.doc_id ? { ...d, ...data } : d))
+          );
+        },
+
+        // onDone — SSE closed (ready or failed): do one final sync refetch
+        () => {
+          qc.invalidateQueries({ queryKey: DOCS_KEY });
+          qc.invalidateQueries({ queryKey: STATS_KEY });
+          cleanup();
+        }
+      );
     },
   });
 }
@@ -59,11 +193,12 @@ export function useDeleteMutation() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: DOCS_KEY });
       qc.invalidateQueries({ queryKey: STATS_KEY });
-      // Deleting a doc cascades to its conversations on the server.
       qc.invalidateQueries({ queryKey: CONVS_KEY });
     },
   });
 }
+
+// ── Conversations ─────────────────────────────────────────────────────────────
 
 export function useConversations() {
   const { token } = useAuth();
@@ -151,7 +286,6 @@ export function useInvalidateConversation() {
   };
 }
 
-/** Apply a server-sent title update to the local TanStack cache without refetching. */
 export function useApplyConversationTitle() {
   const qc = useQueryClient();
   return (convId: string, title: string) => {
@@ -166,6 +300,8 @@ export function useApplyConversationTitle() {
   };
 }
 
+// ── Stats ────────────────────────────────────────────────────────────────────
+
 export function useStats() {
   const { token } = useAuth();
   return useQuery<StatsOut>({
@@ -175,6 +311,8 @@ export function useStats() {
     staleTime: 15_000,
   });
 }
+
+// ── API Keys ─────────────────────────────────────────────────────────────────
 
 export function useApiKeys() {
   const { token } = useAuth();
@@ -208,6 +346,155 @@ export function useRevokeApiKeyMutation() {
   });
 }
 
+// ── Billing ──────────────────────────────────────────────────────────────────
+
+export function useBillingStatus() {
+  const { token } = useAuth();
+  return useQuery<BillingStatus>({
+    queryKey: BILLING_KEY,
+    queryFn: () => getBillingStatus(token!),
+    enabled: !!token,
+    staleTime: 10_000,
+  });
+}
+
+export function useBillingPayments() {
+  const { token } = useAuth();
+  return useQuery<BillingPayment[]>({
+    queryKey: BILLING_PAYMENTS_KEY,
+    queryFn: () => listBillingPayments(token!),
+    enabled: !!token,
+    staleTime: 10_000,
+  });
+}
+
+export function useStartCheckoutMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<{ url: string }, Error>({
+    mutationFn: () => createCheckout(token!),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: BILLING_PAYMENTS_KEY });
+    },
+  });
+}
+
+export function useCancelBillingMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<BillingStatus, Error>({
+    mutationFn: () => cancelBilling(token!),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: BILLING_KEY });
+      qc.invalidateQueries({ queryKey: BILLING_PAYMENTS_KEY });
+    },
+  });
+}
+
+export function useConfirmBillingMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<BillingStatus, Error, { razorpayPaymentId: string }>({
+    mutationFn: ({ razorpayPaymentId }) =>
+      confirmBillingPayment(token!, razorpayPaymentId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: BILLING_KEY });
+      qc.invalidateQueries({ queryKey: BILLING_PAYMENTS_KEY });
+    },
+  });
+}
+
+// ── Shares ───────────────────────────────────────────────────────────────────
+
+export function useShares() {
+  const { token } = useAuth();
+  return useQuery<ShareListItem[]>({
+    queryKey: SHARES_KEY,
+    queryFn: () => listShares(token!),
+    enabled: !!token,
+    staleTime: 10_000,
+  });
+}
+
+export function useRevokeShareMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<void, Error, { shareId: string }>({
+    mutationFn: ({ shareId }) => revokeShare(token!, shareId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: SHARES_KEY });
+    },
+  });
+}
+
+// ── Account ──────────────────────────────────────────────────────────────────
+
+export function useDeleteAccountMutation() {
+  const { token } = useAuth();
+  return useMutation<void, Error>({
+    mutationFn: () => deleteAccount(token!),
+  });
+}
+
+// ── Admin ────────────────────────────────────────────────────────────────────
+
+export function useAdminStats() {
+  const { token, user } = useAuth();
+  return useQuery<AdminStats>({
+    queryKey: ADMIN_STATS_KEY,
+    queryFn: () => getAdminStats(token!),
+    enabled: !!token && !!user?.is_superuser,
+    staleTime: 15_000,
+  });
+}
+
+export function useAdminUsers(page: number, search: string) {
+  const { token, user } = useAuth();
+  return useQuery<AdminUsersPage>({
+    queryKey: [...ADMIN_USERS_KEY, page, search],
+    queryFn: () => listAdminUsers(token!, { page, search }),
+    enabled: !!token && !!user?.is_superuser,
+    staleTime: 10_000,
+  });
+}
+
+export function useAdminFailedDocuments() {
+  const { token, user } = useAuth();
+  return useQuery<AdminFailedDocument[]>({
+    queryKey: ADMIN_FAILED_DOCS_KEY,
+    queryFn: () => listAdminFailedDocuments(token!),
+    enabled: !!token && !!user?.is_superuser,
+    staleTime: 10_000,
+  });
+}
+
+export function useUpdateAdminUserMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<
+    AdminUser,
+    Error,
+    {
+      userId: string;
+      body: Partial<
+        Pick<
+          AdminUser,
+          | "is_active"
+          | "is_superuser"
+          | "subscription_tier"
+          | "subscription_status"
+        >
+      >;
+    }
+  >({
+    mutationFn: ({ userId, body }) => updateAdminUser(token!, userId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ADMIN_USERS_KEY });
+      qc.invalidateQueries({ queryKey: ADMIN_STATS_KEY });
+    },
+  });
+}
+
 export function useRenameMutation() {
   const { token } = useAuth();
   const qc = useQueryClient();
@@ -217,8 +504,7 @@ export function useRenameMutation() {
     { docId: string; filename: string },
     { previous: DocumentOut[] | undefined }
   >({
-    mutationFn: ({ docId, filename }) =>
-      updateDocument(token!, docId, filename),
+    mutationFn: ({ docId, filename }) => updateDocument(token!, docId, filename),
     onMutate: async ({ docId, filename }) => {
       await qc.cancelQueries({ queryKey: DOCS_KEY });
       const previous = qc.getQueryData<DocumentOut[]>(DOCS_KEY);

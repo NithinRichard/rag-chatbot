@@ -24,6 +24,12 @@ class DocumentOut(BaseModel):
     id: str
     filename: str
     chunks: int
+    status: str
+    error_message: str | None = None
+    page_count: int | None = None
+    char_count: int | None = None
+    indexed_chunks: int
+    total_chunks: int | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -37,6 +43,7 @@ class UploadResponse(BaseModel):
     doc_id: str
     filename: str
     chunks: int
+    status: str
 
 
 ChatMode = Literal["new", "regenerate", "edit"]
@@ -66,6 +73,7 @@ class MessageOut(BaseModel):
     id: str
     role: Literal["user", "ai"]
     content: str
+    is_error: bool = False
     sources: list[SourceRef] | None = None
     token_count: int | None = None
     duration_ms: int | None = None
@@ -113,12 +121,20 @@ class StatsOut(BaseModel):
     documents: int
     chunks: int
     bytes: int
+    tier: str
+    requests_used: int
+    request_limit: int
+    document_limit: int
+    storage_limit_bytes: int
+    max_upload_bytes: int
+    quota_reset_at: datetime | None = None
 
 
 class ShareCreate(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
     answer: str = Field(..., min_length=1)
     sources: list[SourceRef] = Field(default_factory=list)
+    ttl_hours: int | None = Field(default=None, ge=1, le=24 * 30)
 
 
 class ShareOut(BaseModel):
@@ -131,6 +147,16 @@ class SharedAnswerPublic(BaseModel):
     answer: str
     sources: list[SourceRef]
     created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ShareListItem(BaseModel):
+    id: str
+    question: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
 
     model_config = {"from_attributes": True}
 
@@ -214,8 +240,12 @@ class UserListItem(BaseModel):
     is_superuser: bool
     created_at: datetime
     request_count: int
+    monthly_requests: int
     document_count: int
+    storage_bytes: int
     subscription_tier: str
+    subscription_status: str
+    subscription_end: datetime | None = None
 
     model_config = {"from_attributes": True}
 
@@ -231,6 +261,10 @@ class DocumentOutSimple(BaseModel):
     id: str
     filename: str
     chunks: int
+    status: str
+    error_message: str | None = None
+    page_count: int | None = None
+    char_count: int | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -250,12 +284,33 @@ class UserDetailOut(UserListItem):
     recent_activity: list[ActivityItem] = Field(default_factory=list)
 
 
+class AdminFailedDocumentOut(BaseModel):
+    id: str
+    user_id: uuid.UUID
+    user_email: str | None = None
+    filename: str
+    status: str
+    error_message: str | None = None
+    page_count: int | None = None
+    char_count: int | None = None
+    total_chunks: int | None = None
+    created_at: datetime
+
+
+class AdminUserUpdate(BaseModel):
+    is_active: bool | None = None
+    is_superuser: bool | None = None
+    subscription_tier: Literal["free", "pro"] | None = None
+    subscription_status: str | None = Field(default=None, max_length=30)
+
+
 # ---------- Billing ----------
 
 class BillingStatus(BaseModel):
     tier: str
     subscription_status: str
     subscription_end: datetime | None = None
+    cancel_at_period_end: bool = False
 
 
 class CheckoutUrl(BaseModel):
@@ -264,3 +319,29 @@ class CheckoutUrl(BaseModel):
 
 class PortalUrl(BaseModel):
     url: str
+
+
+class BillingConfirmRequest(BaseModel):
+    """Confirm Pro upgrade using a Razorpay payment id from the checkout redirect."""
+
+    razorpay_payment_id: str = Field(..., min_length=3, max_length=128)
+
+
+class BillingPaymentOut(BaseModel):
+    id: str
+    provider: str
+    payment_link_id: str | None = None
+    payment_id: str | None = None
+    status: str
+    amount: int
+    currency: str
+    period_start: datetime | None = None
+    period_end: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AccountDeleteRequest(BaseModel):
+    confirmation: str = Field(..., min_length=1, max_length=64)
