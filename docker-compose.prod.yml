@@ -1,0 +1,57 @@
+# docker-compose.prod.yml
+# ----------------------------------------------------------------------------
+# Production override. Apply with:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# What this changes vs the base compose file:
+#   1. Closes Postgres (5432) and Redis (6379/6380) to the public internet.
+#      They stay reachable inside the docker network only.
+#   2. Tightens restart policy to `always` (survive panic + reboot).
+#   3. Adds JSON log rotation so /var/lib/docker/containers/* can't fill the
+#      40 GB Oracle disk over weeks of uptime.
+#   4. Replaces dev-default Postgres credentials with values from .env.
+# ----------------------------------------------------------------------------
+
+services:
+  postgres:
+    # Override the base compose `ports:` list to empty — internal-only.
+    ports: !reset []
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  redis:
+    ports: !reset []
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  backend:
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "10"
+
+  worker:
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "10"
+
+  frontend:
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

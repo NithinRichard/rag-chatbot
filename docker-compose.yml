@@ -3,16 +3,19 @@ services:
     image: pgvector/pgvector:pg16
     container_name: ai-doc-search-postgres
     environment:
-      POSTGRES_USER: rag
-      POSTGRES_PASSWORD: rag
-      POSTGRES_DB: rag
+      POSTGRES_USER: ${POSTGRES_USER:-rag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag}
+      POSTGRES_DB: ${POSTGRES_DB:-rag}
     volumes:
-      - pg-data:/var/postgres/data
+      # FIX: previously mounted at /var/postgres/data which is NOT Postgres's data
+      # directory — meaning data was held in the ephemeral container layer and
+      # silently lost on any container rebuild. The correct path is below.
+      - pg-data:/var/lib/postgresql/data
     ports:
       - "5432:5432"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-rag} -d $${POSTGRES_DB:-rag}"]
       interval: 10s
       timeout: 5s
       retries: 5
