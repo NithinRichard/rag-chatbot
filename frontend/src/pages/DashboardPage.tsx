@@ -23,7 +23,8 @@ import { useChat } from "../hooks/useChat";
 import { useHotkeys } from "../hooks/useHotkeys";
 import { useTheme } from "../hooks/useTheme";
 import { useToast } from "../lib/toast";
-import { generateExecutiveBrief, type Conversation } from "../lib/api";
+import { generateExecutiveBrief, apiRequestVerificationToken, type Conversation } from "../lib/api";
+import { Loader2 } from "lucide-react";
 
 export function DashboardPage() {
   const { user, logout, token } = useAuth();
@@ -37,6 +38,83 @@ export function DashboardPage() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<Conversation | null>(null);
   const [briefPending, setBriefPending] = useState(false);
+
+  const [isResending, setIsResending] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setTimeout(() => setCooldown(cooldown - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
+
+  const handleResendVerification = async () => {
+    if (!user?.email || cooldown > 0) return;
+    setIsResending(true);
+    try {
+      await apiRequestVerificationToken(user.email);
+      toast.success("Verification sent", "Check your inbox for the link.");
+      setCooldown(60);
+    } catch (err) {
+      toast.error("Failed to resend", err instanceof Error ? err.message : "Error sending link.");
+    } finally {
+      setIsResending(false);
+    }
+  };
+
+  if (user && !user.is_verified) {
+    return (
+      <div className="min-h-screen w-full flex items-center justify-center p-6 bg-[var(--color-bg)]">
+        <div className="absolute inset-0 grid-bg opacity-40" aria-hidden />
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="relative w-full max-w-md p-8 rounded-2xl border border-[var(--color-border)] bg-[var(--color-bg-subtle)] shadow-xl flex flex-col items-center text-center"
+        >
+          <div className="size-16 rounded-full bg-ink/5 dark:bg-white/5 flex items-center justify-center mb-6">
+            <ShieldCheck className="size-8 text-ink animate-pulse" />
+          </div>
+
+          <h1 className="font-serif text-3xl tracking-tight text-ink">Verify your email</h1>
+          <p className="mt-4 font-serif text-sm text-[var(--color-ink-muted)] leading-relaxed">
+            We've sent a verification link to <strong className="text-ink">{user.email}</strong>. 
+            Please check your inbox and click the link to activate your account.
+          </p>
+
+          <div className="w-full flex flex-col gap-3 mt-8">
+            <button
+              onClick={handleResendVerification}
+              disabled={isResending || cooldown > 0}
+              className="btn-primary w-full py-3 flex items-center justify-center gap-2"
+            >
+              {isResending ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" />
+                  <span>Sending…</span>
+                </>
+              ) : cooldown > 0 ? (
+                <span>Resend available in {cooldown}s</span>
+              ) : (
+                <span>Resend verification email</span>
+              )}
+            </button>
+
+            <button
+              onClick={logout}
+              className="btn-secondary w-full py-3 flex items-center justify-center gap-2"
+            >
+              <LogOut className="size-4" strokeWidth={1.5} />
+              <span>Log out</span>
+            </button>
+          </div>
+          
+          <p className="mt-8 font-mono text-[9px] uppercase tracking-widest text-[var(--color-ink-muted)]">
+            AI.Document.Search · Security
+          </p>
+        </motion.div>
+      </div>
+    );
+  }
 
   const activeConvId = params.get("conv");
   const urlSearchAll = params.get("all") === "1";

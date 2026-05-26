@@ -715,3 +715,27 @@ export async function streamChat(
     done();
   }
 }
+
+export async function apiRequestVerificationToken(email: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/auth/request-verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Request verification failed (${res.status})`);
+  }
+}
+
+export async function apiVerify(token: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/auth/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  if (!res.ok) {
+    const msg = await safeDetail(res);
+    throw new Error(msg || `Verification failed (${res.status})`);
+  }
+}

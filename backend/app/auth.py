@@ -45,6 +45,20 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         self, user: User, request: Request | None = None
     ) -> None:
         logger.info("User registered id=%s email=%s", user.id, user.email)
+        # Automatically request email verification token on registration
+        try:
+            await self.request_verify(user, request)
+        except Exception as exc:
+            logger.error("Failed to automatically request verify: %s", exc)
+
+    async def on_after_request_verify(
+        self, user: User, token: str, request: Request | None = None
+    ) -> None:
+        logger.info("Verification requested for user id=%s email=%s", user.id, user.email)
+        from .email_service import send_verification_email
+        sent = await send_verification_email(user.email, token)
+        if not sent:
+            logger.error("Failed to send verification email to user_id=%s", user.id)
 
 
 async def get_user_manager(
@@ -69,8 +83,12 @@ auth_backend = AuthenticationBackend(
 fastapi_users = FastAPIUsers[User, uuid.UUID](get_user_manager, [auth_backend])
 
 current_active_user = fastapi_users.current_user(active=True)
+current_active_verified_user = fastapi_users.current_user(active=True, verified=True)
 optional_current_active_user = fastapi_users.current_user(
     active=True, optional=True
+)
+optional_current_active_verified_user = fastapi_users.current_user(
+    active=True, verified=True, optional=True
 )
 
 
@@ -104,6 +122,8 @@ async def get_api_key(
     user = user_result.scalar_one_or_none()
     if user is None or not user.is_active:
         raise HTTPException(status_code=401, detail="User not found or inactive")
+    if not user.is_verified:
+        raise HTTPException(status_code=403, detail="Email verification required")
     return user
 
 
@@ -157,3 +177,22 @@ async def get_optional_user(
             pass
 
     return None
+
+
+async def get_current_verified_user_or_api_key(
+    request: Request,
+    user_from_jwt: User | None = Depends(optional_current_active_verified_user),
+    session: "AsyncSession" = Depends(get_async_session),
+) -> User:
+    """Authenticate via JWT Bearer token OR X-API-Key header, requiring verification. Raises 401/403 if invalid."""
+    if user_from_jwt is not None:
+        return user_from_jwt
+
+    raw_key = request.headers.get("X-API-Key")
+    if raw_key:
+        try:
+            return await get_api_key(request, session)
+        except HTTPException as exc:
+            raise exc
+
+    raise HTTPException(status_code=401, detail="Not authenticated")

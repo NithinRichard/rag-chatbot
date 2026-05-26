@@ -224,29 +224,156 @@ def _retrieve_similar_chunks(
     session: Session,
     user_id: PG_UUID,
     query_embedding: list[float],
+    document_id: str | None = None,
     limit: int = TOP_K,
-) -> list[tuple[str, int, str, float]]:
+) -> list[tuple[str, int, str, float, str]]:
     """Retrieve similar chunks using cosine vector similarity search."""
     embedding_str = "[" + ",".join(f"{x:.6f}" for x in query_embedding) + "]"
+
+    query_filter = "c.user_id = :user_id"
+    params = {"user_id": user_id, "limit": limit}
+    if document_id:
+        query_filter += " AND c.document_id = :document_id"
+        params["document_id"] = document_id
 
     stmt = text(f"""
         SELECT
             c.text,
             c.page_num,
             d.filename as source,
-            1 - (c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})) as similarity
+            1 - (c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})) as similarity,
+            c.document_id
         FROM chunks c
         JOIN documents d ON c.document_id = d.id
-        WHERE c.user_id = :user_id
+        WHERE {query_filter}
         ORDER BY c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})
         LIMIT :limit
     """)
 
-    result = session.execute(stmt, {"user_id": user_id, "limit": limit})
+    result = session.execute(stmt, params)
     return [
-        (row.text, row.page_num, row.source, float(row.similarity))
+        (row.text, row.page_num, row.source, float(row.similarity), row.document_id)
         for row in result.fetchall()
     ]
+
+
+def _retrieve_hybrid_chunks(
+    session: Session,
+    user_id: PG_UUID,
+    query_embedding: list[float],
+    query: str,
+    document_id: str | None = None,
+    doc_ids: list[str] | None = None,
+    limit: int = TOP_K,
+) -> list[tuple[str, int, str, float, str]]:
+    """Retrieve chunks combining pgvector cosine similarity and PostgreSQL FTS using RRF."""
+    # Format embedding for pgvector
+    embedding_str = "[" + ",".join(f"{x:.6f}" for x in query_embedding) + "]"
+
+    # Setup matching filters
+    filter_clauses = ["c.user_id = :user_id"]
+    params = {"user_id": user_id}
+
+    if document_id:
+        filter_clauses.append("c.document_id = :document_id")
+        params["document_id"] = document_id
+    elif doc_ids:
+        filter_clauses.append("c.document_id = ANY(:doc_ids)")
+        params["doc_ids"] = doc_ids
+
+    filter_sql = " AND ".join(filter_clauses)
+
+    # 1. Vector Search Query
+    vector_limit = max(limit * 3, 50)
+    vector_stmt = text(f"""
+        SELECT
+            c.id,
+            c.text,
+            c.page_num,
+            d.filename as source,
+            1 - (c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})) as similarity,
+            c.document_id
+        FROM chunks c
+        JOIN documents d ON c.document_id = d.id
+        WHERE {filter_sql}
+        ORDER BY c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})
+        LIMIT :vector_limit
+    """)
+    params_vector = {**params, "vector_limit": vector_limit}
+
+    vector_results = []
+    try:
+        vector_results = session.execute(vector_stmt, params_vector).fetchall()
+    except Exception as exc:
+        logger.error("Vector search failed: %s", exc)
+
+    # 2. FTS Keyword Query
+    fts_results = []
+    if query.strip():
+        fts_limit = max(limit * 3, 50)
+        fts_stmt = text(f"""
+            SELECT
+                c.id,
+                c.text,
+                c.page_num,
+                d.filename as source,
+                ts_rank_cd(to_tsvector('english', c.text), plainto_tsquery('english', :query)) as rank_score,
+                c.document_id
+            FROM chunks c
+            JOIN documents d ON c.document_id = d.id
+            WHERE {filter_sql} AND to_tsvector('english', c.text) @@ plainto_tsquery('english', :query)
+            ORDER BY rank_score DESC
+            LIMIT :fts_limit
+        """)
+        params_fts = {**params, "query": query, "fts_limit": fts_limit}
+        try:
+            fts_results = session.execute(fts_stmt, params_fts).fetchall()
+        except Exception as exc:
+            logger.warning("FTS query failed: %s", exc)
+
+    # 3. Reciprocal Rank Fusion (RRF)
+    K = 60
+    rrf_scores = {}
+    chunk_map = {}
+
+    for rank, row in enumerate(vector_results, start=1):
+        chunk_id = row.id
+        rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + 1.0 / (K + rank)
+        chunk_map[chunk_id] = {
+            "text": row.text,
+            "page_num": row.page_num,
+            "source": row.source,
+            "similarity": float(row.similarity),
+            "document_id": row.document_id,
+        }
+
+    for rank, row in enumerate(fts_results, start=1):
+        chunk_id = row.id
+        rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + 1.0 / (K + rank)
+        if chunk_id not in chunk_map:
+            chunk_map[chunk_id] = {
+                "text": row.text,
+                "page_num": row.page_num,
+                "source": row.source,
+                "similarity": 0.0,
+                "document_id": row.document_id,
+            }
+
+    # Sort by RRF score descending
+    sorted_chunk_ids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)
+
+    final_results = []
+    for cid in sorted_chunk_ids[:limit]:
+        info = chunk_map[cid]
+        final_results.append((
+            info["text"],
+            info["page_num"],
+            info["source"],
+            info["similarity"],
+            info["document_id"],
+        ))
+
+    return final_results
 
 
 def _delete_document_chunks(session: Session, document_id: str) -> None:
@@ -316,6 +443,33 @@ def _extract_pages_pdfplumber(src: Path) -> list[tuple[int, str]]:
     return pages
 
 
+def _extract_pages_ocr(src: Path) -> list[tuple[int, str]]:
+    """OCR extraction using pdf2image and pytesseract."""
+    pages: list[tuple[int, str]] = []
+    try:
+        from pdf2image import convert_from_path
+        import pytesseract
+    except ImportError as e:
+        logger.error("Failed to import pdf2image or pytesseract: %s", e)
+        return pages
+
+    try:
+        logger.info("Converting PDF pages to images for OCR...")
+        # Convert at 150 DPI for a balance of speed and accuracy
+        images = convert_from_path(str(src), dpi=150)
+        for i, image in enumerate(images):
+            logger.info("Running OCR on page %d/%d...", i + 1, len(images))
+            try:
+                raw = pytesseract.image_to_string(image) or ""
+            except Exception as e:
+                logger.warning("pytesseract failed on page %d: %s", i + 1, e)
+                raw = ""
+            pages.append((i + 1, raw))
+    except Exception as exc:
+        logger.error("OCR extraction failed: %s", exc)
+    return pages
+
+
 def process_pdf(
     file_path: str | Path,
     filename: str,
@@ -372,6 +526,15 @@ def process_pdf(
         elif not raw_pages:
             logger.info("pypdf failed entirely, falling back to pdfplumber for %s", filename)
             raw_pages = _extract_pages_pdfplumber(src)
+
+        # If we still have almost no text, fall back to OCR
+        pdfplumber_chars = sum(len(t) for _, t in raw_pages)
+        if pdfplumber_chars < 100:
+            logger.info(
+                "pdfplumber yielded only %d chars, falling back to OCR (tesseract) for %s",
+                pdfplumber_chars, filename,
+            )
+            raw_pages = _extract_pages_ocr(src)
 
         page_count = len(raw_pages)
         logger.info("PDF opened: %d pages, streaming pipeline starting...", page_count)
@@ -477,42 +640,46 @@ def _sources_payload(docs: list[LCDocument]) -> list[dict]:
 
 
 def _retrieve_single(user_id: str, doc_id: str, question: str) -> list[LCDocument]:
-    """Retrieve relevant chunks for a single document using vector search."""
+    """Retrieve relevant chunks for a single document using hybrid search."""
     with SyncSessionLocal() as session:
         user_uuid = uuid.UUID(user_id)
         query_embedding = _embeddings().embed_query(question)
-        results = _retrieve_similar_chunks(
+        results = _retrieve_hybrid_chunks(
             session=session,
             user_id=user_uuid,
             query_embedding=query_embedding,
+            query=question,
+            document_id=doc_id,
             limit=TOP_K,
         )
         return [
             LCDocument(
                 page_content=t,
-                metadata={"source": source, "page": page_num - 1, "similarity": sim},
+                metadata={"source": source, "page": page_num - 1, "similarity": sim, "doc_id": chunk_doc_id},
             )
-            for t, page_num, source, sim in results
+            for t, page_num, source, sim, chunk_doc_id in results
         ]
 
 
 def _retrieve_global(user_id: str, doc_ids: list[str], question: str) -> list[LCDocument]:
-    """Search across all documents the user owns using vector search."""
+    """Search across all documents the user owns using hybrid search."""
     with SyncSessionLocal() as session:
         user_uuid = uuid.UUID(user_id)
         query_embedding = _embeddings().embed_query(question)
-        results = _retrieve_similar_chunks(
+        results = _retrieve_hybrid_chunks(
             session=session,
             user_id=user_uuid,
             query_embedding=query_embedding,
+            query=question,
+            doc_ids=doc_ids,
             limit=GLOBAL_TOP_K,
         )
         return [
             LCDocument(
                 page_content=t,
-                metadata={"source": source, "page": page_num - 1, "similarity": sim},
+                metadata={"source": source, "page": page_num - 1, "similarity": sim, "doc_id": chunk_doc_id},
             )
-            for t, page_num, source, sim in results
+            for t, page_num, source, sim, chunk_doc_id in results
         ]
 
 

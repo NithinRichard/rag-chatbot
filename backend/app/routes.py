@@ -23,7 +23,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from .auth import ADMIN_EMAILS, current_active_user, get_current_user_or_api_key
+from .auth import (
+    ADMIN_EMAILS,
+    current_active_user,
+    current_active_verified_user,
+    get_current_user_or_api_key,
+    get_current_verified_user_or_api_key,
+)
 from .db import AsyncSessionLocal, get_async_session
 from .indexing_queue import enqueue_document_indexing
 from .models_db import (
@@ -106,7 +112,7 @@ router = APIRouter(prefix="/api", tags=["rag"])
 
 @router.get("/documents", response_model=list[DocumentOut])
 async def list_documents(
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[DocumentOut]:
     stmt = (
@@ -121,7 +127,7 @@ async def list_documents(
 @router.post("/upload", response_model=UploadResponse)
 async def upload(
     file: UploadFile = File(...),
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> UploadResponse:
     limit_upload(user.id.hex)
@@ -222,7 +228,7 @@ async def upload(
 @router.get("/documents/{doc_id}/file")
 async def get_document_file(
     doc_id: str,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> FileResponse:
     stmt = select(Document).where(
@@ -259,7 +265,7 @@ async def get_document_file(
 @router.get("/documents/{doc_id}/status", response_model=DocumentOut)
 async def get_document_status(
     doc_id: str,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> DocumentOut:
     stmt = select(Document).where(
@@ -275,7 +281,7 @@ async def get_document_status(
 async def stream_document_status(
     doc_id: str,
     request: Request,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
 ) -> StreamingResponse:
     """SSE endpoint that pushes document status changes until ready/failed."""
 
@@ -345,7 +351,7 @@ async def stream_document_status(
 async def update_document(
     doc_id: str,
     payload: DocumentUpdate,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> DocumentOut:
     filename = payload.filename.strip()
@@ -373,7 +379,7 @@ async def update_document(
 )
 async def delete_document(
     doc_id: str,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> Response:
     stmt = select(Document).where(
@@ -505,7 +511,7 @@ async def _serialize_conv(
 async def list_conversations(
     doc_id: str | None = Query(default=None),
     search_all: bool | None = Query(default=None),
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[ConversationOut]:
     stmt = select(Conversation).where(Conversation.user_id == user.id)
@@ -521,7 +527,7 @@ async def list_conversations(
 @router.post("/conversations", response_model=ConversationOut, status_code=201)
 async def create_conversation(
     payload: ConversationCreate,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationOut:
     if payload.doc_id:
@@ -559,7 +565,7 @@ async def create_conversation(
 )
 async def get_conversation(
     conv_id: str,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationDetail:
     conv = await _owned_conversation(conv_id, user, session)
@@ -574,7 +580,7 @@ async def get_conversation(
 async def rename_conversation(
     conv_id: str,
     payload: ConversationUpdate,
-    user: User = Depends(get_current_user_or_api_key),
+    user: User = Depends(get_current_verified_user_or_api_key),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationOut:
     conv = await _owned_conversation(conv_id, user, session)
@@ -591,7 +597,7 @@ async def rename_conversation(
 )
 async def delete_conversation(
     conv_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> Response:
     conv = await _owned_conversation(conv_id, user, session)
@@ -606,7 +612,7 @@ async def delete_conversation(
 @router.post("/share", response_model=ShareOut, status_code=201)
 async def create_share(
     payload: ShareCreate,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> ShareOut:
     limit_share(user.id.hex)
@@ -630,7 +636,7 @@ async def create_share(
 
 @router.get("/share", response_model=list[ShareListItem])
 async def list_shares(
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[ShareListItem]:
     stmt = (
@@ -645,7 +651,7 @@ async def list_shares(
 @router.post("/share/{share_id}/revoke", status_code=204, response_class=Response)
 async def revoke_share(
     share_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> Response:
     stmt = select(SharedAnswer).where(
@@ -702,7 +708,7 @@ async def _conversation_with_messages(
 )
 async def create_brief(
     payload: BriefGenerateRequest,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> BriefOut:
     """Generate a structured executive brief from chat + RAG on the conv scope."""
@@ -778,7 +784,7 @@ async def create_brief(
 @router.get("/briefs/{brief_id}", response_model=BriefOut)
 async def get_brief(
     brief_id: str,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> BriefOut:
     stmt = select(Brief).where(
@@ -1256,7 +1262,7 @@ async def delete_account(
 @router.post("/chat")
 async def chat(
     payload: ChatRequest,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_active_verified_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> StreamingResponse:
     limit_chat(user.id.hex)
