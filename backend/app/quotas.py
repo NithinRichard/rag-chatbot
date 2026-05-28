@@ -13,8 +13,8 @@ if TYPE_CHECKING:
 
 TIER_LIMITS = {
     "free": {
-        "requests_per_period": 100,
-        "max_documents": 10,
+        "requests_per_period": 50,
+        "max_documents": 5,
         "max_storage_bytes": 100 * 1024 * 1024,  # 100 MB
         "max_upload_bytes": 25 * 1024 * 1024,  # 25 MB
     },
