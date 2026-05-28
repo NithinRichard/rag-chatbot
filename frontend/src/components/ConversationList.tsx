@@ -1,5 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, MessageSquare, MoreHorizontal, Pencil, Plus, Trash2, X } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  Check,
+  Files,
+  FileText,
+  MessageSquare,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { Conversation } from "../lib/api";
 
 interface ConversationListProps {
@@ -12,6 +23,8 @@ interface ConversationListProps {
   onDelete: (conv: Conversation) => void;
 }
 
+const easeOut = [0.22, 1, 0.36, 1] as const;
+
 export function ConversationList({
   conversations,
   activeId,
@@ -23,49 +36,110 @@ export function ConversationList({
 }: ConversationListProps) {
   return (
     <div className="flex flex-col min-h-0">
-      <div className="flex items-center justify-between px-4 pt-4 pb-2">
-        <p className="font-mono text-[10px] uppercase tracking-[0.25em] text-[var(--color-ink-muted)]">
-          Recent chats
-        </p>
-        <button
+      <div className="flex items-center justify-between px-5 pt-4 pb-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="size-1 bg-ink shrink-0" aria-hidden />
+          <p className="font-mono text-[10px] uppercase tracking-[0.22em] text-ink">
+            Recent chats
+          </p>
+          {conversations.length > 0 && (
+            <span className="font-mono text-[10px] tabular-nums text-[var(--color-ink-muted)]">
+              {conversations.length}
+            </span>
+          )}
+        </div>
+        <motion.button
           type="button"
           onClick={onNewChat}
-          className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-ink hover:opacity-70 transition-opacity"
+          whileHover={{ y: -1 }}
+          whileTap={{ scale: 0.96 }}
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.18em] text-ink hover:bg-[var(--color-bg-subtle)] transition-colors"
           aria-label="Start a new chat"
           title="New chat"
         >
-          <Plus size={12} strokeWidth={1.5} />
+          <Plus size={11} strokeWidth={1.75} />
           <span>New</span>
-        </button>
+        </motion.button>
       </div>
+
       <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
         {isLoading ? (
-          <EmptyRow>Loading…</EmptyRow>
+          <LoadingRows />
         ) : conversations.length === 0 ? (
-          <EmptyRow>No chats yet. Start one with the + button.</EmptyRow>
+          <EmptyState onNewChat={onNewChat} />
         ) : (
-          <ul className="pb-4">
-            {conversations.map((c) => (
-              <ConversationItem
-                key={c.id}
-                conversation={c}
-                active={c.id === activeId}
-                onSelect={() => onSelect(c)}
-                onRename={(title) => onRename(c.id, title)}
-                onDelete={() => onDelete(c)}
-              />
-            ))}
-          </ul>
+          <motion.ul
+            initial={{ opacity: 0 }}
+            animate={{
+              opacity: 1,
+              transition: { staggerChildren: 0.03 },
+            }}
+            className="pb-4"
+          >
+            <AnimatePresence initial={false}>
+              {conversations.map((c) => (
+                <ConversationItem
+                  key={c.id}
+                  conversation={c}
+                  active={c.id === activeId}
+                  onSelect={() => onSelect(c)}
+                  onRename={(title) => onRename(c.id, title)}
+                  onDelete={() => onDelete(c)}
+                />
+              ))}
+            </AnimatePresence>
+          </motion.ul>
         )}
       </div>
     </div>
   );
 }
 
-function EmptyRow({ children }: { children: React.ReactNode }) {
+function LoadingRows() {
   return (
-    <div className="px-4 py-3 font-serif text-[13px] text-[var(--color-ink-muted)]">
-      {children}
+    <div className="flex flex-col gap-1.5 px-5 py-3" aria-busy="true">
+      {Array.from({ length: 4 }).map((_, i) => (
+        <div
+          key={i}
+          className="h-12 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] animate-pulse"
+          style={{ borderRadius: 6 }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function EmptyState({ onNewChat }: { onNewChat: () => void }) {
+  return (
+    <div className="px-5 py-6 flex flex-col items-start gap-3">
+      <div
+        className="inline-flex items-center justify-center size-9 bg-[var(--color-bg-subtle)] border border-[var(--color-border)]"
+        style={{ borderRadius: 8 }}
+        aria-hidden
+      >
+        <MessageSquare
+          size={14}
+          strokeWidth={1.5}
+          className="text-[var(--color-ink-muted)]"
+        />
+      </div>
+      <div>
+        <p className="font-serif text-[13.5px] text-ink leading-snug">
+          No chats yet
+        </p>
+        <p className="mt-1 font-serif text-[12px] text-[var(--color-ink-muted)] leading-snug">
+          Pick a document or toggle Search all, then ask anything to start one.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={onNewChat}
+        className="inline-flex items-center gap-1 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-ink border border-[var(--color-border)] hover:border-ink transition-colors"
+        style={{ borderRadius: 4 }}
+      >
+        <Plus size={11} strokeWidth={1.75} aria-hidden />
+        <span>Start a chat</span>
+      </button>
     </div>
   );
 }
@@ -115,26 +189,53 @@ function ConversationItem({
   const scopeLabel = conversation.search_all
     ? "Search all docs"
     : conversation.doc_filename ?? "Document";
+  const ScopeIcon = conversation.search_all ? Files : FileText;
 
   return (
-    <li className="relative">
+    <motion.li
+      layout
+      initial={{ opacity: 0, x: -6 }}
+      animate={{ opacity: 1, x: 0 }}
+      exit={{ opacity: 0, x: -8 }}
+      transition={{ duration: 0.18, ease: easeOut }}
+      className="relative px-2"
+    >
+      {/* Active state: left accent bar instead of full ink fill — feels more refined */}
+      {active && (
+        <motion.span
+          layoutId="conversation-active-rail"
+          transition={{ duration: 0.2, ease: easeOut }}
+          aria-hidden
+          className="absolute left-0 top-1 bottom-1 w-[3px] bg-ink"
+          style={{ borderTopRightRadius: 2, borderBottomRightRadius: 2 }}
+        />
+      )}
+
       <div
-        className={`group flex items-start gap-2 px-4 py-2.5 cursor-pointer transition-colors ${
+        className={[
+          "group flex items-start gap-2.5 px-3 py-2.5 cursor-pointer transition-colors",
           active
-            ? "bg-[var(--color-ink)] text-[var(--color-ink-inverse)]"
-            : "hover:bg-[var(--color-bg-subtle)] text-ink"
-        }`}
+            ? "bg-[var(--color-bg-subtle)] text-ink"
+            : "hover:bg-[var(--color-bg-subtle)] text-ink",
+        ].join(" ")}
+        style={{ borderRadius: 6 }}
         onClick={() => {
           if (!editing) onSelect();
         }}
       >
-        <MessageSquare
-          size={14}
-          strokeWidth={1.5}
-          className={`mt-0.5 shrink-0 ${
-            active ? "text-[var(--color-ink-inverse)]" : "text-[var(--color-ink-muted)]"
-          }`}
-        />
+        <span
+          aria-hidden
+          className={[
+            "mt-0.5 shrink-0 inline-flex items-center justify-center size-5 border transition-colors",
+            active
+              ? "border-ink bg-ink text-inverse"
+              : "border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-ink-muted)] group-hover:border-ink group-hover:text-ink",
+          ].join(" ")}
+          style={{ borderRadius: 4 }}
+        >
+          <ScopeIcon size={11} strokeWidth={1.5} />
+        </span>
+
         <div className="min-w-0 flex-1">
           {editing ? (
             <div className="flex items-center gap-1.5">
@@ -152,11 +253,7 @@ function ConversationItem({
                   }
                 }}
                 onClick={(e) => e.stopPropagation()}
-                className={`w-full bg-transparent outline-none font-serif text-[13px] leading-tight border-b ${
-                  active
-                    ? "border-[var(--color-ink-inverse)] text-[var(--color-ink-inverse)]"
-                    : "border-ink text-ink"
-                }`}
+                className="w-full bg-transparent outline-none font-serif text-[13px] leading-tight border-b border-ink text-ink pb-0.5"
               />
               <button
                 type="button"
@@ -165,7 +262,7 @@ function ConversationItem({
                   commit();
                 }}
                 aria-label="Save title"
-                className="opacity-70 hover:opacity-100"
+                className="text-ink opacity-70 hover:opacity-100"
               >
                 <Check size={12} strokeWidth={1.5} />
               </button>
@@ -176,7 +273,7 @@ function ConversationItem({
                   cancel();
                 }}
                 aria-label="Cancel rename"
-                className="opacity-70 hover:opacity-100"
+                className="text-[var(--color-ink-muted)] opacity-70 hover:opacity-100"
               >
                 <X size={12} strokeWidth={1.5} />
               </button>
@@ -184,20 +281,23 @@ function ConversationItem({
           ) : (
             <>
               <p
-                className="font-serif text-[13px] leading-snug truncate"
+                className={[
+                  "font-serif text-[13px] leading-snug truncate",
+                  active ? "text-ink" : "text-ink",
+                ].join(" ")}
                 title={conversation.title}
               >
                 {conversation.title}
               </p>
               <p
-                className={`mt-0.5 font-mono text-[10px] uppercase tracking-widest truncate ${
-                  active
-                    ? "text-[color-mix(in_srgb,var(--color-ink-inverse)_60%,transparent)]"
-                    : "text-[var(--color-ink-muted)]"
-                }`}
+                className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.18em] truncate text-[var(--color-ink-muted)]"
                 title={scopeLabel}
               >
-                {scopeLabel}
+                <span className="truncate">{scopeLabel}</span>
+                <span className="mx-1.5 opacity-50">·</span>
+                <span className="tabular-nums">
+                  {formatRelative(conversation.updated_at)}
+                </span>
               </p>
             </>
           )}
@@ -212,44 +312,94 @@ function ConversationItem({
                 setMenuOpen((v) => !v);
               }}
               aria-label="Conversation options"
-              className={`opacity-0 group-hover:opacity-80 ${
-                menuOpen ? "opacity-80" : ""
-              } transition-opacity`}
+              aria-expanded={menuOpen}
+              className={[
+                "p-1 -mr-1 transition-opacity",
+                menuOpen
+                  ? "opacity-100"
+                  : "opacity-0 group-hover:opacity-80 focus:opacity-100",
+              ].join(" ")}
             >
-              <MoreHorizontal size={14} strokeWidth={1.5} />
+              <MoreHorizontal
+                size={14}
+                strokeWidth={1.5}
+                className="text-[var(--color-ink-muted)] hover:text-ink"
+              />
             </button>
-            {menuOpen && (
-              <div
-                className="absolute right-0 top-6 z-10 min-w-[140px] border border-[var(--color-border)] bg-[var(--color-bg)] shadow-[4px_4px_0_var(--color-border)]"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setEditing(true);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 font-mono text-[11px] uppercase tracking-widest text-ink hover:bg-[var(--color-bg-subtle)]"
+
+            <AnimatePresence>
+              {menuOpen && (
+                <motion.div
+                  initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                  transition={{ duration: 0.12, ease: easeOut }}
+                  role="menu"
+                  className="absolute right-0 top-7 z-10 min-w-[148px] border border-[var(--color-border)] bg-[var(--color-bg)] shadow-lg overflow-hidden"
+                  style={{ borderRadius: 6 }}
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  <Pencil size={12} strokeWidth={1.5} />
-                  <span>Rename</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onDelete();
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 font-mono text-[11px] uppercase tracking-widest text-[var(--color-danger)] hover:bg-[var(--color-bg-subtle)]"
-                >
-                  <Trash2 size={12} strokeWidth={1.5} />
-                  <span>Delete</span>
-                </button>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setEditing(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.18em] text-ink hover:bg-[var(--color-bg-subtle)] transition-colors"
+                  >
+                    <Pencil size={11} strokeWidth={1.5} aria-hidden />
+                    <span>Rename</span>
+                  </button>
+                  <div
+                    aria-hidden
+                    className="h-px bg-[var(--color-border)]"
+                  />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onDelete();
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.18em] text-[var(--color-danger)] hover:bg-[color-mix(in_srgb,var(--color-danger)_6%,transparent)] transition-colors"
+                  >
+                    <Trash2 size={11} strokeWidth={1.5} aria-hidden />
+                    <span>Delete</span>
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         )}
       </div>
-    </li>
+    </motion.li>
   );
+}
+
+/**
+ * Format an ISO timestamp as a compact relative label.
+ * "Just now" · "5m" · "2h" · "Yesterday" · "3d" · "12 Mar"
+ */
+function formatRelative(iso: string): string {
+  try {
+    const then = new Date(iso).getTime();
+    const now = Date.now();
+    const diff = now - then;
+    const minute = 60 * 1000;
+    const hour = 60 * minute;
+    const day = 24 * hour;
+
+    if (diff < minute) return "just now";
+    if (diff < hour) return `${Math.floor(diff / minute)}m`;
+    if (diff < day) return `${Math.floor(diff / hour)}h`;
+    if (diff < 2 * day) return "yesterday";
+    if (diff < 7 * day) return `${Math.floor(diff / day)}d`;
+    return new Date(iso).toLocaleDateString(undefined, {
+      day: "numeric",
+      month: "short",
+    });
+  } catch {
+    return "";
+  }
 }

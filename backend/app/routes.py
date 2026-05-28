@@ -31,7 +31,7 @@ from .auth import (
     get_current_verified_user_or_api_key,
 )
 from .db import AsyncSessionLocal, get_async_session
-from .indexing_queue import enqueue_document_indexing
+from .indexing_queue import enqueue_document_indexing, enqueue_intelligence_retry
 from .models_db import (
     BillingPayment,
     Brief,
@@ -69,6 +69,8 @@ from .schemas import (
     ConversationDetail,
     ConversationOut,
     ConversationUpdate,
+    DocumentIntelligenceOut,
+    DocumentIntelligencePayload,
     DocumentOut,
     DocumentUpdate,
     MessageOut,
@@ -283,13 +285,16 @@ async def stream_document_status(
     request: Request,
     user: User = Depends(get_current_verified_user_or_api_key),
 ) -> StreamingResponse:
-    """SSE endpoint that pushes document status changes until ready/failed."""
+    """SSE endpoint that pushes document status changes until both indexing
+    and the auto-intelligence pass reach a terminal state."""
+
+    INTEL_TERMINAL = {"ready", "failed", "not_started", "skipped"}
 
     async def event_stream():
-        # Establish the connection immediately (SSE comment frame).
         yield ": connected\n\n"
 
         last_status: str | None = None
+        last_intel_status: str | None = None
         poll_interval_s = 1.0
         max_wait_s = 2 * 60 * 60  # 2 hours (aligns with worker job timeout)
         elapsed_s = 0.0
@@ -310,7 +315,12 @@ async def stream_document_status(
                 return
 
             current_status = str(row.status or "")
-            if current_status != last_status:
+            current_intel = str(row.intelligence_status or "pending")
+            changed = (
+                current_status != last_status
+                or current_intel != last_intel_status
+            )
+            if changed:
                 yield sse_encode(
                     {
                         "status": current_status,
@@ -320,18 +330,22 @@ async def stream_document_status(
                         "error_message": row.error_message,
                         "indexed_chunks": int(row.indexed_chunks or 0),
                         "total_chunks": row.total_chunks,
+                        "intelligence_status": current_intel,
                     }
                 )
                 last_status = current_status
+                last_intel_status = current_intel
 
-            if current_status in ("ready", "failed"):
+            indexing_done = current_status in ("ready", "failed")
+            intel_done = current_intel in INTEL_TERMINAL
+            # If indexing failed we'll never run intelligence — close the stream.
+            if current_status == "failed" or (indexing_done and intel_done):
                 yield SSE_TERMINATOR
                 return
 
             await asyncio.sleep(poll_interval_s)
             elapsed_s += poll_interval_s
 
-        # Timed out (client can reconnect if desired)
         yield sse_encode({"error": "Status stream timed out"})
         yield SSE_TERMINATOR
 
@@ -344,6 +358,112 @@ async def stream_document_status(
         event_stream(),
         media_type="text/event-stream",
         headers=headers,
+    )
+
+
+@router.get(
+    "/documents/{doc_id}/intelligence",
+    response_model=DocumentIntelligenceOut,
+)
+async def get_document_intelligence(
+    doc_id: str,
+    user: User = Depends(get_current_verified_user_or_api_key),
+    session: AsyncSession = Depends(get_async_session),
+) -> DocumentIntelligenceOut:
+    """Return the auto-generated intelligence payload for a document.
+
+    Status can be one of: pending, processing, ready, failed, not_started,
+    skipped. The payload is only populated when status == 'ready'.
+    """
+    stmt = select(Document).where(
+        Document.id == doc_id, Document.user_id == user.id
+    )
+    document = (await session.execute(stmt)).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    raw = document.intelligence if isinstance(document.intelligence, dict) else None
+    payload: DocumentIntelligencePayload | None = None
+    if raw:
+        try:
+            payload = DocumentIntelligencePayload.model_validate(raw)
+        except Exception:
+            logger.exception(
+                "Stored intelligence payload failed validation for doc=%s", doc_id
+            )
+            payload = None
+
+    raw_status = str(document.intelligence_status or "pending").lower()
+    allowed_status = {
+        "pending",
+        "processing",
+        "ready",
+        "failed",
+        "not_started",
+        "skipped",
+    }
+    safe_status = raw_status if raw_status in allowed_status else "pending"
+
+    return DocumentIntelligenceOut(
+        doc_id=document.id,
+        filename=document.filename,
+        status=safe_status,  # type: ignore[arg-type]
+        error_message=document.intelligence_error,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/documents/{doc_id}/intelligence/retry",
+    response_model=DocumentIntelligenceOut,
+)
+async def retry_document_intelligence(
+    doc_id: str,
+    user: User = Depends(get_current_verified_user_or_api_key),
+    session: AsyncSession = Depends(get_async_session),
+) -> DocumentIntelligenceOut:
+    """Re-run the auto-intelligence pass for a previously-indexed document.
+
+    Useful when the first pass crashed (prompt error, LLM unavailable, etc.).
+    The PDF is not re-uploaded or re-indexed — the worker just regenerates the
+    summary / entities / risks / questions using the existing chunks.
+    """
+    stmt = select(Document).where(
+        Document.id == doc_id, Document.user_id == user.id
+    )
+    document = (await session.execute(stmt)).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    if document.status != "ready":
+        raise HTTPException(
+            status_code=409,
+            detail="Document is not indexed yet. Wait for indexing to finish.",
+        )
+    if document.intelligence_status in ("pending", "processing"):
+        raise HTTPException(
+            status_code=409,
+            detail="Intelligence is already in progress for this document.",
+        )
+
+    document.intelligence_status = "pending"
+    document.intelligence_error = None
+    await session.commit()
+    await session.refresh(document)
+
+    enqueue_intelligence_retry(
+        doc_id=document.id,
+        user_id_hex=user.id.hex,
+        filename=document.filename,
+        page_count=int(document.page_count or 0),
+    )
+
+    return DocumentIntelligenceOut(
+        doc_id=document.id,
+        filename=document.filename,
+        status="pending",
+        error_message=None,
+        payload=None,
     )
 
 

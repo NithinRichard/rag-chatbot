@@ -7,7 +7,15 @@ import {
   type ForwardedRef,
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Pencil, Square, X } from "lucide-react";
+import {
+  ArrowDown,
+  FileUp,
+  Pencil,
+  Sparkles,
+  Square,
+  Timer,
+  X,
+} from "lucide-react";
 import { MessageBubble } from "./MessageBubble";
 import type { Message } from "../hooks/useChat";
 import { isMac } from "../hooks/useHotkeys";
@@ -34,6 +42,13 @@ interface ChatWindowProps {
   leftSlot?: React.ReactNode;
   /** Imperative handle for parent to focus / start edit. */
   handleRef?: ForwardedRef<ChatWindowHandle>;
+  /** When the message list is empty, render this instead of the default
+   *  "Ask anything" empty state. Used by the dashboard to show the
+   *  auto-generated document intelligence panel. */
+  emptyStateContent?: React.ReactNode;
+  /** Whether the user has at least one document in their vault. Drives the
+   *  copy and visuals in the empty state hero. */
+  hasDocuments?: boolean;
 }
 
 const SINGLE_DOC_PROMPTS = [
@@ -64,6 +79,8 @@ export function ChatWindow({
   headerRight,
   leftSlot,
   handleRef,
+  emptyStateContent,
+  hasDocuments = true,
 }: ChatWindowProps) {
   const [value, setValue] = useState("");
   const [editing, setEditing] = useState(false);
@@ -136,11 +153,14 @@ export function ChatWindow({
         className="flex-1 overflow-y-auto scrollbar-thin px-4 md:px-10 py-6 md:py-8"
       >
         {messages.length === 0 ? (
-          <EmptyState
-            disabled={disabled}
-            searchAll={searchAll}
-            onPick={onPromptPick}
-          />
+          emptyStateContent ?? (
+            <EmptyState
+              disabled={disabled}
+              searchAll={searchAll}
+              hasDocuments={hasDocuments}
+              onPick={onPromptPick}
+            />
+          )
         ) : (
           <div className="mx-auto max-w-3xl flex flex-col gap-8">
             <AnimatePresence initial={false}>
@@ -309,50 +329,214 @@ function Divider() {
 function EmptyState({
   disabled,
   searchAll,
+  hasDocuments,
   onPick,
 }: {
   disabled: boolean;
   searchAll: boolean;
+  hasDocuments: boolean;
   onPick: (q: string) => void;
 }) {
+  // First-run hero: no documents at all. This is the most important empty
+  // state — onboarding lives here. Show the three-step value proposition.
+  if (!hasDocuments) {
+    return <FirstRunHero />;
+  }
+
+  if (disabled) {
+    return <SelectScopeHero />;
+  }
+
   const prompts = searchAll ? SEARCH_ALL_PROMPTS : SINGLE_DOC_PROMPTS;
   return (
-    <div className="h-full grid place-items-center text-center px-4">
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
+      className="h-full grid place-items-center text-center px-4"
+    >
       <div className="max-w-xl w-full">
-        <p className="font-mono text-[10px] uppercase tracking-[0.25em] text-[var(--color-ink-muted)]">
-          {disabled ? "No document selected" : "Ready"}
-        </p>
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.22em] text-[var(--color-accent)] border border-[color-mix(in_srgb,var(--color-accent)_30%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_8%,transparent)] px-2 py-1">
+          <Sparkles size={11} strokeWidth={1.5} aria-hidden />
+          Ready
+        </span>
         <h2 className="mt-5 font-serif text-3xl md:text-4xl leading-tight tracking-tight">
-          {disabled
-            ? "Pick a document, or search them all."
-            : "Ask anything. Cited by design."}
+          Ask anything. Cited by design.
         </h2>
-        <p className="mt-5 font-serif text-base text-[var(--color-ink-muted)]">
-          {disabled
-            ? "Upload a PDF from the sidebar, or toggle Search all documents to query your entire vault at once."
-            : "Answers stream in real-time, grounded in your source PDFs with filename + page citations."}
+        <p className="mt-5 font-serif text-[15px] text-[var(--color-ink-muted)] leading-relaxed">
+          Answers stream in real-time, grounded in your source PDFs with
+          filename and page citations.
         </p>
-        {!disabled && (
-          <div className="mt-8 flex flex-col items-stretch gap-2">
-            <p className="font-mono text-[10px] uppercase tracking-widest text-[var(--color-ink-muted)] text-left">
-              Try asking
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {prompts.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => onPick(p)}
-                  className="text-left border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-3 py-2.5 font-serif text-[14px] leading-snug text-[var(--color-ink)] hover:border-ink transition-colors"
+        <div className="mt-8 flex flex-col items-stretch gap-2">
+          <p className="font-mono text-[10px] uppercase tracking-[0.22em] text-[var(--color-ink-muted)] text-left">
+            Try asking
+          </p>
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{
+              opacity: 1,
+              transition: { staggerChildren: 0.06, delayChildren: 0.1 },
+            }}
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+          >
+            {prompts.map((p) => (
+              <motion.button
+                key={p}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                whileHover={{ y: -1 }}
+                whileTap={{ scale: 0.99 }}
+                transition={{ duration: 0.18 }}
+                type="button"
+                onClick={() => onPick(p)}
+                className="text-left border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-3 py-2.5 font-serif text-[14px] leading-snug text-[var(--color-ink)] hover:border-ink hover:bg-[var(--color-surface)] transition-colors"
+                style={{ borderRadius: 6 }}
+              >
+                {p}
+              </motion.button>
+            ))}
+          </motion.div>
+        </div>
+      </div>
+    </motion.div>
+  );
+}
+
+const ONBOARDING_STEPS = [
+  {
+    Icon: FileUp,
+    label: "Upload",
+    desc: "Drop any PDF in the sidebar. Privately stored in your vault.",
+  },
+  {
+    Icon: Timer,
+    label: "Auto-index",
+    desc: "Chunks, embeddings, and an executive summary in ~30 seconds.",
+  },
+  {
+    Icon: Sparkles,
+    label: "Ask",
+    desc: "Streaming answers with filename and page-level citations.",
+  },
+];
+
+function FirstRunHero() {
+  return (
+    <div className="h-full grid place-items-center px-4 relative">
+      {/* Subtle grid + accent glow background to mark this as the hero state */}
+      <div className="absolute inset-0 grid-bg opacity-30" aria-hidden />
+      <div
+        aria-hidden
+        className="pointer-events-none absolute -top-10 left-1/3 size-72 rounded-full opacity-50 blur-3xl"
+        style={{
+          background:
+            "radial-gradient(circle, color-mix(in srgb, var(--color-accent) 18%, transparent), transparent 70%)",
+        }}
+      />
+
+      <motion.div
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+        className="relative max-w-2xl w-full text-center"
+      >
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.22em] text-[var(--color-accent)] border border-[color-mix(in_srgb,var(--color-accent)_30%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_8%,transparent)] px-2 py-1">
+          <Sparkles size={11} strokeWidth={1.5} aria-hidden />
+          Welcome — let's index your first document
+        </span>
+
+        <h2 className="mt-6 font-serif text-3xl md:text-[2.4rem] leading-[1.1] tracking-tight">
+          Your private document intelligence,
+          <br className="hidden md:inline" />
+          <span className="text-[var(--color-ink-muted)]"> ready in seconds.</span>
+        </h2>
+
+        <p className="mt-5 font-serif text-[15px] text-[var(--color-ink-muted)] leading-relaxed max-w-prose mx-auto">
+          Upload a PDF and get an auto-generated summary, key entities, risk
+          flags, and five suggested questions — before you type a single word.
+          Every answer cites the exact filename and page.
+        </p>
+
+        <motion.ol
+          initial={{ opacity: 0 }}
+          animate={{
+            opacity: 1,
+            transition: { staggerChildren: 0.1, delayChildren: 0.2 },
+          }}
+          className="mt-10 grid grid-cols-1 md:grid-cols-3 gap-3 text-left"
+        >
+          {ONBOARDING_STEPS.map(({ Icon, label, desc }, i) => (
+            <motion.li
+              key={label}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+              className="relative border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-4 flex flex-col gap-2.5"
+              style={{ borderRadius: 10 }}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden
+                  className="inline-flex items-center justify-center size-7 bg-ink text-inverse"
                   style={{ borderRadius: 6 }}
                 >
-                  {p}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
+                  <Icon size={14} strokeWidth={1.5} />
+                </span>
+                <span className="font-mono text-[10px] tabular-nums uppercase tracking-[0.22em] text-[var(--color-ink-muted)]">
+                  Step {String(i + 1).padStart(2, "0")}
+                </span>
+                <span className="ml-auto font-mono text-[10px] uppercase tracking-[0.18em] text-ink">
+                  {label}
+                </span>
+              </div>
+              <p className="font-serif text-[13.5px] leading-relaxed text-ink">
+                {desc}
+              </p>
+            </motion.li>
+          ))}
+        </motion.ol>
+
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ delay: 0.55, duration: 0.3 }}
+          className="mt-10 inline-flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.22em] text-[var(--color-ink-muted)]"
+        >
+          <ArrowDown
+            size={12}
+            strokeWidth={1.75}
+            aria-hidden
+            className="md:hidden"
+          />
+          <span className="hidden md:inline">←</span>
+          <span>Upload a PDF from the sidebar to begin</span>
+        </motion.div>
+      </motion.div>
     </div>
+  );
+}
+
+function SelectScopeHero() {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.25 }}
+      className="h-full grid place-items-center text-center px-4"
+    >
+      <div className="max-w-xl w-full">
+        <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-[var(--color-ink-muted)]">
+          No scope selected
+        </span>
+        <h2 className="mt-4 font-serif text-3xl md:text-4xl leading-tight tracking-tight">
+          Pick a document, or search them all.
+        </h2>
+        <p className="mt-5 font-serif text-[15px] text-[var(--color-ink-muted)] leading-relaxed">
+          Choose a single PDF for focused answers, or toggle{" "}
+          <span className="text-ink">Search all documents</span> to query your
+          entire vault at once.
+        </p>
+      </div>
+    </motion.div>
   );
 }

@@ -1,19 +1,27 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
+import { AlertCircle, Loader2, Mail } from "lucide-react";
+import { motion } from "framer-motion";
+import { AuthShell } from "../components/AuthShell";
+import { AuthField } from "../components/AuthField";
 import { API_BASE } from "../lib/api";
+
+const easeOut = [0.22, 1, 0.36, 1] as const;
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
-  const [status, setStatus] = useState<"idle" | "loading" | "sent" | "error">("idle");
+  const [status, setStatus] = useState<"idle" | "loading" | "sent" | "error">(
+    "idle"
+  );
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setStatus("loading");
     try {
       const res = await fetch(`${API_BASE}/auth/forgot-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email: email.trim() }),
       });
       if (res.ok) {
         setStatus("sent");
@@ -26,90 +34,103 @@ export default function ForgotPasswordPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4">
-      <div className="w-full max-w-sm">
-        <div className="mb-8 text-center">
-          <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-            Forgot password
-          </h1>
-          <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
-            Enter your email and we'll send you a reset link.
-          </p>
-        </div>
-
-        {status === "sent" ? (
-          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 text-center">
-            <div className="text-3xl mb-3">📬</div>
-            <p className="text-sm text-zinc-700 dark:text-zinc-300 font-medium">
+    <AuthShell
+      title="Forgot password"
+      subtitle="Enter your email and we'll send you a reset link."
+    >
+      {status === "sent" ? (
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, ease: easeOut }}
+          className="flex flex-col items-center gap-5 py-2"
+        >
+          <span
+            aria-hidden
+            className="inline-flex items-center justify-center size-12 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] text-ink"
+            style={{ borderRadius: 10 }}
+          >
+            <Mail size={20} strokeWidth={1.5} />
+          </span>
+          <div className="text-center">
+            <p className="font-serif text-[16px] text-ink leading-snug">
               Check your inbox
             </p>
-            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="mt-2 font-serif text-sm text-[var(--color-ink-muted)] leading-relaxed">
               If that email is registered you'll receive a reset link shortly.
               The link expires in 1 hour.
             </p>
-            <Link
-              to="/login"
-              className="mt-4 inline-block text-sm text-zinc-900 dark:text-zinc-100 underline underline-offset-4"
-            >
-              Back to login
-            </Link>
           </div>
-        ) : (
-          <form
-            onSubmit={handleSubmit}
-            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4"
+          <Link
+            to="/login"
+            className="font-serif text-sm text-ink underline underline-offset-4 decoration-[var(--color-border)] hover:decoration-[var(--color-ink)] transition-colors"
           >
-            <div>
-              <label
-                htmlFor="email"
-                className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1.5"
-              >
-                Email address
-              </label>
-              <input
-                id="email"
-                type="email"
-                required
-                autoFocus
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700
-                           bg-zinc-50 dark:bg-zinc-800 px-3 py-2 text-sm
-                           text-zinc-900 dark:text-zinc-100
-                           placeholder:text-zinc-400 dark:placeholder:text-zinc-500
-                           focus:outline-none focus:ring-2 focus:ring-zinc-900 dark:focus:ring-zinc-100"
-              />
-            </div>
+            Back to sign in
+          </Link>
+        </motion.div>
+      ) : (
+        <form onSubmit={handleSubmit} className="flex flex-col gap-5" noValidate>
+          <AuthField
+            label="Email"
+            type="email"
+            autoComplete="email"
+            value={email}
+            onChange={setEmail}
+            placeholder="you@team.com"
+          />
 
-            {status === "error" && (
-              <p className="text-sm text-red-500">
+          {status === "error" && (
+            <motion.div
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              role="alert"
+              className="flex items-start gap-2 border border-[color-mix(in_srgb,var(--color-danger)_40%,transparent)] bg-[color-mix(in_srgb,var(--color-danger)_8%,transparent)] px-3 py-2.5"
+              style={{ borderRadius: 6 }}
+            >
+              <AlertCircle
+                size={13}
+                strokeWidth={1.5}
+                className="mt-0.5 shrink-0 text-[var(--color-danger)]"
+                aria-hidden
+              />
+              <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--color-danger)] leading-snug">
                 Something went wrong. Please try again.
               </p>
+            </motion.div>
+          )}
+
+          <motion.button
+            type="submit"
+            disabled={status === "loading"}
+            whileHover={status === "loading" ? undefined : { y: -1 }}
+            whileTap={status === "loading" ? undefined : { scale: 0.98 }}
+            className="btn-primary mt-2 justify-between w-full"
+          >
+            {status === "loading" ? (
+              <>
+                <Loader2 size={12} strokeWidth={1.5} className="animate-spin" />
+                <span>Sending…</span>
+              </>
+            ) : (
+              <>
+                <span>Send reset link</span>
+                <span aria-hidden>→</span>
+              </>
             )}
+          </motion.button>
 
-            <button
-              type="submit"
-              disabled={status === "loading"}
-              className="w-full rounded-lg bg-zinc-900 dark:bg-zinc-100
-                         text-white dark:text-zinc-900 text-sm font-semibold
-                         py-2.5 transition hover:opacity-90 disabled:opacity-50"
+          <p className="font-serif text-sm text-[var(--color-ink-muted)] text-center">
+            Remember it?{" "}
+            <Link
+              to="/login"
+              className="text-ink underline underline-offset-4 decoration-[var(--color-border)] hover:decoration-[var(--color-ink)] transition-colors"
             >
-              {status === "loading" ? "Sending…" : "Send reset link"}
-            </button>
-
-            <p className="text-center text-sm text-zinc-500 dark:text-zinc-400">
-              Remember it?{" "}
-              <Link
-                to="/login"
-                className="text-zinc-900 dark:text-zinc-100 underline underline-offset-4"
-              >
-                Log in
-              </Link>
-            </p>
-          </form>
-        )}
-      </div>
-    </div>
+              Sign in
+            </Link>
+            .
+          </p>
+        </form>
+      )}
+    </AuthShell>
   );
 }

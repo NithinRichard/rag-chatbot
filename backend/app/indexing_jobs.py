@@ -12,6 +12,7 @@ from .services import (
     PDFTooLargeError,
     ProcessedPDF,
     delete_index,
+    generate_document_intelligence,
     process_pdf,
 )
 
@@ -104,6 +105,112 @@ async def _index_document(
             "RQ indexing ready doc=%s chunks=%d pages=%d chars=%d",
             doc_id, result.chunks, result.page_count, result.char_count,
         )
+        # Second pass: auto-generate document intelligence (summary, entities,
+        # risks, suggested questions) so the user gets instant value before
+        # they type a single question. Runs in the same job — failures are
+        # recorded on the document row but do NOT fail the indexing job.
+        await _run_intelligence_pass(
+            doc_id=doc_id,
+            user_id_hex=user_id_hex,
+            filename=filename,
+            page_count=result.page_count,
+        )
+
+
+def retry_intelligence_job(
+    *,
+    doc_id: str,
+    user_id_hex: str,
+    filename: str,
+    page_count: int,
+) -> None:
+    """RQ entry point for a stand-alone intelligence retry.
+
+    Skips the PDF indexing pass entirely — assumes chunks + embeddings already
+    exist for `doc_id`. Used by the `POST /documents/{id}/intelligence/retry`
+    endpoint when the first auto-intelligence pass failed.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(
+            _run_intelligence_pass(
+                doc_id=doc_id,
+                user_id_hex=user_id_hex,
+                filename=filename,
+                page_count=page_count,
+            )
+        )
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
+
+
+async def _run_intelligence_pass(
+    *,
+    doc_id: str,
+    user_id_hex: str,
+    filename: str,
+    page_count: int,
+) -> None:
+    """Generate the auto-intelligence payload for a freshly-indexed document.
+
+    Stored on `documents.intelligence` (JSON). Errors are recorded on
+    `documents.intelligence_error` and the indexing job itself stays green.
+    """
+    async with AsyncSessionLocal() as session:
+        doc = await session.get(Document, doc_id)
+        if doc is None:
+            logger.warning("Document %s vanished before intelligence pass", doc_id)
+            return
+        doc.intelligence_status = "processing"
+        doc.intelligence_error = None
+        await session.commit()
+
+    try:
+        payload = await generate_document_intelligence(
+            user_id=user_id_hex,
+            doc_id=doc_id,
+            filename=filename,
+            page_count=page_count,
+        )
+    except RuntimeError as exc:
+        logger.warning("Intelligence skipped for doc=%s: %s", doc_id, exc)
+        await _mark_intelligence_failed(doc_id, str(exc))
+        return
+    except Exception as exc:
+        logger.exception("Intelligence generation failed for doc=%s", doc_id)
+        await _mark_intelligence_failed(
+            doc_id,
+            f"{type(exc).__name__}: {exc}"[:500],
+        )
+        return
+
+    async with AsyncSessionLocal() as session:
+        doc = await session.get(Document, doc_id)
+        if doc is None:
+            return
+        doc.intelligence = payload
+        doc.intelligence_status = "ready"
+        doc.intelligence_error = None
+        await session.commit()
+    logger.info(
+        "Intelligence ready doc=%s summary_chars=%d risks=%d questions=%d",
+        doc_id,
+        len(payload.get("summary") or ""),
+        len(payload.get("risks") or []),
+        len(payload.get("suggested_questions") or []),
+    )
+
+
+async def _mark_intelligence_failed(doc_id: str, message: str) -> None:
+    async with AsyncSessionLocal() as session:
+        doc = await session.get(Document, doc_id)
+        if doc is None:
+            return
+        doc.intelligence_status = "failed"
+        doc.intelligence_error = message[:500]
+        await session.commit()
 
 
 async def _mark_document_failed(

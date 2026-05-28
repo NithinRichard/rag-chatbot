@@ -39,3 +39,31 @@ def enqueue_document_indexing(
         failure_ttl=86400,
     )
     return job.id
+
+
+def enqueue_intelligence_retry(
+    *,
+    doc_id: str,
+    user_id_hex: str,
+    filename: str,
+    page_count: int,
+) -> str:
+    """Re-run only the auto-intelligence pass for an already-indexed document.
+
+    Used when the first pass failed (e.g. prompt-template / model error) and
+    the user wants to retry without re-uploading the PDF.
+    """
+    queue = get_indexing_queue()
+    job = queue.enqueue(
+        "app.indexing_jobs.retry_intelligence_job",
+        kwargs={
+            "doc_id": doc_id,
+            "user_id_hex": user_id_hex,
+            "filename": filename,
+            "page_count": page_count,
+        },
+        job_timeout="30m",
+        result_ttl=3600,
+        failure_ttl=86400,
+    )
+    return job.id

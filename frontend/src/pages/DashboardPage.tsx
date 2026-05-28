@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { FileText, LogOut, Menu, Moon, Plus, Settings, ShieldCheck, Sun, Trash2, X } from "lucide-react";
 import { DocumentList } from "../components/DocumentList";
+import { DocumentIntelligencePanel } from "../components/DocumentIntelligencePanel";
 import { FileUpload } from "../components/FileUpload";
 import { ChatWindow, type ChatWindowHandle } from "../components/ChatWindow";
 import { ConversationList } from "../components/ConversationList";
@@ -14,7 +15,9 @@ import {
   useConversations,
   useCreateConversationMutation,
   useDeleteConversationMutation,
+  useDocumentIntelligence,
   useDocuments,
+  useRetryDocumentIntelligenceMutation,
   useInvalidateConversation,
   useRenameConversationMutation,
   useStats,
@@ -155,6 +158,22 @@ export function DashboardPage() {
     !activeConvId &&
     (!scopeSearchAll || readyDocuments.length === 0) &&
     (!selectedDoc || selectedDoc.status !== "ready");
+
+  // Document for which we should show auto-intelligence. The empty state
+  // surfaces it when the user has a single doc in scope and the conversation
+  // has no messages yet — exactly when "instant value" matters most.
+  const intelligenceDocId = useMemo(() => {
+    if (scopeSearchAll) return null;
+    if (activeConv && activeConv.search_all) return null;
+    return activeConv?.doc_id ?? scopeDocId ?? null;
+  }, [activeConv, scopeDocId, scopeSearchAll]);
+  const intelligenceDoc = useMemo(() => {
+    if (!intelligenceDocId) return null;
+    return documents?.find((d) => d.id === intelligenceDocId) ?? null;
+  }, [documents, intelligenceDocId]);
+  const { data: intelligence, isLoading: intelLoading } =
+    useDocumentIntelligence(intelligenceDocId);
+  const retryIntelMut = useRetryDocumentIntelligenceMutation();
 
   // Scope chosen by the UI (URL or active conv)
   const selectDocument = useCallback(
@@ -400,6 +419,38 @@ export function DashboardPage() {
       ? "Ask across all your documents…"
       : "Ask a question about this document…";
 
+  // Render the auto-intelligence panel in the chat's empty state when a
+  // single document is in scope. The instant the worker finishes the second
+  // pass, the SSE flips the query and this panel re-renders with content.
+  const emptyStateContent = useMemo(() => {
+    if (!intelligenceDoc || intelligenceDoc.status !== "ready") return undefined;
+    const intelStatus = intelligence?.status ?? intelligenceDoc.intelligence_status;
+    if (intelStatus === "not_started" || intelStatus === "skipped") {
+      return undefined;
+    }
+    return (
+      <div className="mx-auto max-w-3xl">
+        <DocumentIntelligencePanel
+          filename={intelligenceDoc.filename}
+          docId={intelligenceDoc.id}
+          data={intelligence}
+          isLoading={intelLoading}
+          onAskQuestion={(q) => void handleSubmit(q)}
+          onRetry={() => {
+            retryIntelMut.mutate({ docId: intelligenceDoc.id });
+          }}
+          isRetrying={retryIntelMut.isPending}
+        />
+      </div>
+    );
+  }, [
+    intelligenceDoc,
+    intelligence,
+    intelLoading,
+    handleSubmit,
+    retryIntelMut,
+  ]);
+
   const headerRight = (
     <div className="flex items-center gap-2">
       {(scopeDocId || scopeSearchAll) && (
@@ -612,6 +663,8 @@ export function DashboardPage() {
           onRegenerate={activeConvId ? regenerate : undefined}
           headerRight={headerRight}
           handleRef={chatHandleRef}
+          emptyStateContent={emptyStateContent}
+          hasDocuments={hasAny}
           leftSlot={
             <button
               type="button"

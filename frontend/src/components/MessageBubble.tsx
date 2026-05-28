@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
-import { Check, Copy, ExternalLink, Link2, Pencil, RefreshCw } from "lucide-react";
+import {
+  Check,
+  Copy,
+  FileText,
+  Link2,
+  Pencil,
+  RefreshCw,
+} from "lucide-react";
 import type { Message } from "../hooks/useChat";
 import { MarkdownText } from "./MarkdownText";
 import { useOpenPdf } from "../hooks/useOpenPdf";
@@ -143,26 +150,76 @@ export function MessageBubble({
 function SourceChips({ sources }: { sources: ChatSource[] }) {
   const openPdf = useOpenPdf();
   return (
-    <div className="mt-3 flex flex-wrap gap-2">
+    <div
+      className="mt-4 flex flex-wrap items-center gap-1.5"
+      aria-label="Source citations"
+    >
+      <span
+        className="font-mono text-[9px] uppercase tracking-[0.22em] text-[var(--color-ink-muted)] mr-1"
+        aria-hidden
+      >
+        Sources
+      </span>
       {sources.map((s, i) => {
-        const label = `${truncateFilename(s.source ?? "source")}${
-          typeof s.page === "number" ? ` · p.${s.page}` : ""
-        }`;
+        const name = truncateFilename(s.source ?? "source");
+        const pageNum = typeof s.page === "number" ? s.page : null;
         const canOpen = Boolean(s.doc_id);
+        const idx = String(i + 1).padStart(2, "0");
+
+        const inner = (
+          <>
+            <span
+              aria-hidden
+              className="inline-flex items-center justify-center font-mono text-[9px] tabular-nums text-[var(--color-ink-muted)] group-hover:text-ink transition-colors"
+            >
+              {idx}
+            </span>
+            <FileText
+              size={11}
+              strokeWidth={1.5}
+              aria-hidden
+              className="text-[var(--color-ink-muted)] group-hover:text-ink transition-colors"
+            />
+            <span className="font-serif text-[12px] text-ink leading-none">
+              {name}
+            </span>
+            {pageNum !== null && (
+              <span
+                aria-hidden
+                className="font-mono text-[10px] tabular-nums text-[var(--color-ink-muted)] group-hover:text-ink transition-colors border-l border-[var(--color-border)] pl-1.5 ml-0.5"
+              >
+                p.{pageNum}
+              </span>
+            )}
+          </>
+        );
+
+        const baseClass =
+          "group inline-flex items-center gap-1.5 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] pl-1.5 pr-2 py-1 transition-colors";
+
         if (!canOpen) {
           return (
             <span
               key={i}
-              className="inline-flex items-center gap-1 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-[var(--color-ink-muted)]"
+              className={baseClass}
+              style={{ borderRadius: 4 }}
+              title={
+                pageNum !== null
+                  ? `${s.source ?? "source"} (p. ${pageNum})`
+                  : s.source ?? "source"
+              }
             >
-              {label}
+              {inner}
             </span>
           );
         }
         return (
-          <button
+          <motion.button
             key={i}
             type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={{ duration: 0.12 }}
             onClick={() =>
               openPdf({
                 docId: s.doc_id!,
@@ -171,13 +228,13 @@ function SourceChips({ sources }: { sources: ChatSource[] }) {
               })
             }
             title={`Open ${s.source ?? "PDF"}${
-              typeof s.page === "number" ? ` at page ${s.page}` : ""
+              pageNum !== null ? ` at page ${pageNum}` : ""
             }`}
-            className="inline-flex items-center gap-1 border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-[var(--color-ink-muted)] hover:border-ink hover:text-ink transition-colors"
+            className={`${baseClass} hover:border-ink hover:bg-[var(--color-bg)] cursor-pointer`}
+            style={{ borderRadius: 4 }}
           >
-            <span>{label}</span>
-            <ExternalLink size={10} strokeWidth={1.75} aria-hidden />
-          </button>
+            {inner}
+          </motion.button>
         );
       })}
     </div>

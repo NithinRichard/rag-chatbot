@@ -11,6 +11,8 @@ import {
   getBillingStatus,
   getAdminStats,
   getConversation,
+  getDocumentIntelligence,
+  retryDocumentIntelligence,
   getStats,
   listAdminFailedDocuments,
   listAdminUsers,
@@ -35,6 +37,7 @@ import {
   type BillingStatus,
   type Conversation,
   type ConversationDetail,
+  type DocumentIntelligenceOut,
   type DocumentOut,
   type ShareListItem,
   type StatsOut,
@@ -47,6 +50,7 @@ import { fetchEventSource } from "@microsoft/fetch-event-source";
 const DOCS_KEY = ["documents"] as const;
 const STATS_KEY = ["stats"] as const;
 const CONVS_KEY = ["conversations"] as const;
+const intelKey = (docId: string) => ["document-intelligence", docId] as const;
 const API_KEYS_KEY = ["api-keys"] as const;
 const BILLING_KEY = ["billing-status"] as const;
 const BILLING_PAYMENTS_KEY = ["billing-payments"] as const;
@@ -62,8 +66,9 @@ const convKey = (id: string) => ["conversation", id] as const;
  * Opens an SSE stream for a single document's processing status.
  * Returns a cleanup function — call it to abort the stream.
  *
- * The backend pushes updates only when status changes, and closes
- * the stream automatically when status reaches "ready" or "failed".
+ * The backend pushes updates whenever either indexing status OR auto-
+ * intelligence status changes, and closes the stream once both reach a
+ * terminal state (or indexing failed).
  */
 function streamDocumentStatus(
   token: string,
@@ -92,11 +97,6 @@ function streamDocumentStatus(
           error?: string;
         };
         onUpdate(payload);
-        const status = payload.status;
-        if (status === "ready" || status === "failed") {
-          onDone();
-          close();
-        }
       } catch {
         // skip malformed frames
       }
@@ -106,6 +106,11 @@ function streamDocumentStatus(
       onDone();
       close();
       throw new Error("SSE closed"); // prevents fetchEventSource auto-retry
+    },
+
+    onclose() {
+      onDone();
+      close();
     },
   });
 
@@ -153,6 +158,7 @@ export function useUploadMutation() {
                 total_chunks: null,
                 page_count: null,
                 char_count: null,
+                intelligence_status: "pending" as const,
                 error_message: null,
                 created_at: new Date().toISOString(),
               },
@@ -161,23 +167,35 @@ export function useUploadMutation() {
       );
       qc.invalidateQueries({ queryKey: STATS_KEY });
 
+      let lastIntelStatus: string | undefined;
+
       // 2. Open an SSE stream for this document only.
       //    The backend pushes status changes; we patch the cache in-place.
       const cleanup = streamDocumentStatus(
         token!,
         res.doc_id,
 
-        // onUpdate — patch only this doc in the cache, no full refetch
         (data) => {
           qc.setQueryData<DocumentOut[]>(DOCS_KEY, (prev) =>
             prev?.map((d) => (d.id === res.doc_id ? { ...d, ...data } : d))
           );
+
+          // Refresh the auto-intelligence query whenever its status changes.
+          // We don't ship the payload on the SSE — small wire format and the
+          // UI fetches it on demand once status flips to "ready".
+          if (
+            data.intelligence_status &&
+            data.intelligence_status !== lastIntelStatus
+          ) {
+            lastIntelStatus = data.intelligence_status;
+            qc.invalidateQueries({ queryKey: intelKey(res.doc_id) });
+          }
         },
 
-        // onDone — SSE closed (ready or failed): do one final sync refetch
         () => {
           qc.invalidateQueries({ queryKey: DOCS_KEY });
           qc.invalidateQueries({ queryKey: STATS_KEY });
+          qc.invalidateQueries({ queryKey: intelKey(res.doc_id) });
           cleanup();
         }
       );
@@ -491,6 +509,53 @@ export function useUpdateAdminUserMutation() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ADMIN_USERS_KEY });
       qc.invalidateQueries({ queryKey: ADMIN_STATS_KEY });
+    },
+  });
+}
+
+// ── Document intelligence ────────────────────────────────────────────────────
+
+/**
+ * Fetches the auto-generated intelligence payload for a single document.
+ *
+ * Disabled when no docId is selected. Re-runs whenever the SSE invalidates
+ * the key (see `streamDocumentStatus` → `useUploadMutation`), so the panel
+ * lights up the instant the worker finishes the second pass.
+ *
+ * Polls every 3s while the backend is still pending/processing so users who
+ * reload the page mid-job still see the panel come to life.
+ */
+export function useDocumentIntelligence(docId: string | null) {
+  const { token } = useAuth();
+  return useQuery<DocumentIntelligenceOut>({
+    queryKey: docId ? intelKey(docId) : ["document-intelligence", "__none__"],
+    queryFn: () => getDocumentIntelligence(token!, docId!),
+    enabled: !!token && !!docId,
+    staleTime: 5_000,
+    retry: false,
+    refetchInterval: (query) => {
+      const data = query.state.data as DocumentIntelligenceOut | undefined;
+      if (!data) return false;
+      return data.status === "pending" || data.status === "processing"
+        ? 3_000
+        : false;
+    },
+  });
+}
+
+/**
+ * Re-runs the auto-intelligence pass for a document that previously failed.
+ * Optimistically flips the cached status to "pending" so the panel switches
+ * to its loading state immediately while the worker picks the job up.
+ */
+export function useRetryDocumentIntelligenceMutation() {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<DocumentIntelligenceOut, Error, { docId: string }>({
+    mutationFn: ({ docId }) => retryDocumentIntelligence(token!, docId),
+    onSuccess: (data, { docId }) => {
+      qc.setQueryData<DocumentIntelligenceOut>(intelKey(docId), data);
+      qc.invalidateQueries({ queryKey: DOCS_KEY });
     },
   });
 }

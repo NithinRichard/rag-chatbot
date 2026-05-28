@@ -7,7 +7,15 @@ Requires:
 Env vars:
   RESEND_API_KEY   — from resend.com dashboard
   EMAIL_FROM       — verified sender address (e.g. noreply@yourdomain.com)
-  FRONTEND_URL     — used to build reset link (already in .env.example)
+  FRONTEND_URL     — used to build reset / verify links (already in .env.example)
+
+Resend sandbox (onboarding@resend.dev):
+  Test sender only delivers to the email on your Resend account. Other recipients
+  fail with "You can only send testing emails to your own email address".
+  Fix: verify a domain at resend.com/domains and set EMAIL_FROM to that domain.
+
+Local dev without inbox delivery:
+  DEV_PASSWORD_RESET_LINK_IN_LOGS=true  (also logs verification links)
 """
 from __future__ import annotations
 
@@ -22,6 +30,66 @@ logger = logging.getLogger(__name__)
 resend.api_key = os.getenv("RESEND_API_KEY", "")
 EMAIL_FROM = os.getenv("EMAIL_FROM", "noreply@yourdomain.com")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:8080").rstrip("/")
+
+_RESEND_SANDBOX_FROM = "resend.dev"
+
+
+def _dev_links_enabled() -> bool:
+    return os.getenv("DEV_PASSWORD_RESET_LINK_IN_LOGS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def warn_resend_config() -> None:
+    """Log actionable Resend setup hints at API startup."""
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    email_from = os.getenv("EMAIL_FROM", EMAIL_FROM).strip()
+
+    if not api_key:
+        logger.warning(
+            "RESEND_API_KEY is not set — verification and password-reset emails will "
+            "not be sent. Set RESEND_API_KEY in backend/.env and restart."
+        )
+        return
+
+    if _RESEND_SANDBOX_FROM in email_from.lower():
+        logger.warning(
+            "EMAIL_FROM uses Resend's test sender (%s). Resend ONLY delivers to the "
+            "email address on your Resend account — all other recipients will fail. "
+            "For real users: verify a domain at https://resend.com/domains and set "
+            "EMAIL_FROM to e.g. noreply@yourdomain.com",
+            email_from,
+        )
+
+    if _dev_links_enabled():
+        logger.warning(
+            "DEV_PASSWORD_RESET_LINK_IN_LOGS is enabled — verify/reset URLs are "
+            "printed to backend logs when mail send is attempted (useful when Resend "
+            "rejects delivery or for local testing)."
+        )
+
+
+def _log_resend_failure(kind: str, to_email: str, exc: Exception) -> None:
+    """Surface Resend API errors clearly (sandbox restrictions are common)."""
+    msg = str(exc).strip()
+    logger.error(
+        "Resend %s email FAILED for %s: %s",
+        kind,
+        to_email,
+        msg or type(exc).__name__,
+    )
+    if "only send testing emails to your own email" in msg.lower():
+        logger.error(
+            "Resend sandbox: register with your Resend account email, OR verify a "
+            "custom domain and change EMAIL_FROM away from onboarding@resend.dev"
+        )
+    if _dev_links_enabled():
+        logger.error(
+            "Check logs above for DEV_*_LINK_IN_LOGS — the link may still be usable "
+            "without inbox delivery."
+        )
 
 
 def _reset_email_html(reset_url: str) -> str:
@@ -85,12 +153,7 @@ async def send_password_reset_email(email: str, token: str) -> bool:
     # JWTs may contain +, =, & — must be query-encoded or the link breaks in email clients.
     reset_url = f"{frontend}/reset-password?token={quote(token, safe='')}"
 
-    dev_log = os.getenv("DEV_PASSWORD_RESET_LINK_IN_LOGS", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    if dev_log:
+    if _dev_links_enabled():
         logger.warning(
             "DEV_PASSWORD_RESET_LINK_IN_LOGS: reset URL for %s — %s",
             email,
@@ -113,10 +176,10 @@ async def send_password_reset_email(email: str, token: str) -> bool:
             "html": _reset_email_html(reset_url),
         }
         resend.Emails.send(params)
-        logger.info("Password reset email queued/sent via Resend for %s", email)
+        logger.info("Password reset email sent via Resend to %s", email)
         return True
     except Exception as exc:
-        logger.exception("Failed to send password reset email to %s: %s", email, exc)
+        _log_resend_failure("password reset", email, exc)
         return False
 
 
@@ -176,15 +239,9 @@ async def send_verification_email(email: str, token: str) -> bool:
     email_from = os.getenv("EMAIL_FROM", EMAIL_FROM).strip()
     frontend = os.getenv("FRONTEND_URL", FRONTEND_URL).rstrip("/")
 
-    # JWTs may contain characters that need query encoding
     verify_url = f"{frontend}/verify-email?token={quote(token, safe='')}"
 
-    dev_log = os.getenv("DEV_PASSWORD_RESET_LINK_IN_LOGS", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    if dev_log:
+    if _dev_links_enabled():
         logger.warning(
             "DEV_VERIFICATION_LINK_IN_LOGS: verify URL for %s — %s",
             email,
@@ -206,9 +263,8 @@ async def send_verification_email(email: str, token: str) -> bool:
             "html": _verify_email_html(verify_url),
         }
         resend.Emails.send(params)
-        logger.info("Verification email queued/sent via Resend for %s", email)
+        logger.info("Verification email sent via Resend to %s", email)
         return True
     except Exception as exc:
-        logger.exception("Failed to send verification email to %s: %s", email, exc)
+        _log_resend_failure("verification", email, exc)
         return False
-

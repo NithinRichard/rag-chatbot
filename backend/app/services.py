@@ -964,3 +964,297 @@ async def generate_executive_brief(
         )
 
     return sections, sources
+
+
+# ---------- Auto document intelligence ---------------------------------------
+#
+# Runs once on the worker right after indexing succeeds. Produces a one-page
+# executive summary, named entities, flagged risk phrases, and 5 suggested
+# starter questions — so the user sees instant value before typing a word.
+
+INTEL_MAX_CONTEXT_CHARS = int(os.getenv("INTEL_MAX_CONTEXT_CHARS", "16000"))
+INTEL_SAMPLE_CHUNK_LIMIT = int(os.getenv("INTEL_SAMPLE_CHUNK_LIMIT", "24"))
+
+# NOTE: LangChain's ChatPromptTemplate parses `{name}` placeholders out of every
+# message string. The JSON schema below contains literal braces that are NOT
+# template variables — they must be escaped as `{{` / `}}` so the renderer
+# emits single braces to the LLM and does not try to bind `{ "document_type" ...`
+# as a variable name. Earlier versions hit:
+#   KeyError: 'Input to ChatPromptTemplate is missing variables {\'\\n  "document_type"\'}'
+# Keep this escaping in place when editing the schema.
+_INTEL_SYSTEM = """You are a senior document analyst. \
+Read the DOCUMENT EXCERPTS below and produce a structured \
+"instant intelligence" report aimed at a busy executive who has not yet \
+read the document.
+
+Return ONLY a single JSON object — no markdown fences, no prose around it.
+
+Schema (every field required, arrays may be empty):
+{{
+  "document_type": "one short label (e.g. 'Master Services Agreement', \
+'Quarterly Report', 'Research Paper', 'Lease', 'Policy Document', 'Resume')",
+  "summary": "5-8 sentence executive summary covering purpose, parties, \
+core terms / findings, and outcome. Plain English, no jargon.",
+  "entities": {{
+    "dates":         ["concrete dates / deadlines mentioned in the text"],
+    "people":        ["named individuals with role if known"],
+    "organizations": ["companies, agencies, parties, institutions"],
+    "amounts":       ["money, percentages, quantities with units"],
+    "locations":     ["cities, jurisdictions, addresses"],
+    "obligations":   ["what each party must do — terse one-liners"]
+  }},
+  "risks": [
+    {{
+      "phrase":   "exact short phrase from the document that triggered the flag",
+      "category": "liability | termination | penalty | confidentiality | \
+indemnity | compliance | financial | other",
+      "context":  "≤200 char surrounding sentence that gives context",
+      "page":     <integer page number or null>,
+      "severity": "low | medium | high"
+    }}
+  ],
+  "suggested_questions": [
+    "Exactly 5 sharp, document-grounded questions a reader would want \
+answered first. Specific, not generic."
+  ]
+}}
+
+Rules:
+- Use ONLY information present in the excerpts. Do NOT invent dates, \
+amounts, names, or page numbers.
+- Skip a section gracefully (use []) if the document genuinely lacks it.
+- For `risks`, focus on clauses that could create legal, financial, or \
+operational exposure (liability, indemnity, termination, penalties, \
+confidentiality breaches, compliance obligations).
+- Pages in `risks[].page` MUST be one of the page numbers shown in the \
+excerpts' "[source p. N]" labels.
+"""
+
+_INTEL_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", _INTEL_SYSTEM),
+        (
+            "human",
+            "FILENAME: {filename}\n\nDOCUMENT EXCERPTS:\n{context}",
+        ),
+    ]
+)
+
+
+def _sample_chunks_for_intelligence(
+    user_id: str, doc_id: str
+) -> list[LCDocument]:
+    """Pull a representative sample of chunks across the document.
+
+    We don't have one tight question for intelligence — we want broad coverage.
+    Strategy: take the first N chunks (intro / parties / scope), the last few
+    (signatures, schedules), and a stride sample from the middle.
+    """
+    with SyncSessionLocal() as session:
+        user_uuid = uuid.UUID(user_id)
+        stmt = text("""
+            SELECT
+                c.text,
+                c.page_num,
+                d.filename as source,
+                c.chunk_index,
+                c.document_id
+            FROM chunks c
+            JOIN documents d ON c.document_id = d.id
+            WHERE c.user_id = :user_id AND c.document_id = :doc_id
+            ORDER BY c.chunk_index ASC
+        """)
+        rows = session.execute(
+            stmt, {"user_id": user_uuid, "doc_id": doc_id}
+        ).fetchall()
+
+    if not rows:
+        return []
+
+    total = len(rows)
+    target = min(INTEL_SAMPLE_CHUNK_LIMIT, total)
+    if total <= target:
+        picked = list(range(total))
+    else:
+        # Always keep the first 3 and last 3, then stride-sample the middle.
+        head = list(range(min(3, total)))
+        tail = list(range(max(0, total - 3), total))
+        middle_budget = max(0, target - len(head) - len(tail))
+        middle_pool = list(range(3, max(3, total - 3)))
+        if middle_budget and middle_pool:
+            step = max(1, len(middle_pool) // middle_budget)
+            middle = middle_pool[::step][:middle_budget]
+        else:
+            middle = []
+        picked = sorted(set(head + middle + tail))
+
+    docs: list[LCDocument] = []
+    for idx in picked:
+        row = rows[idx]
+        docs.append(
+            LCDocument(
+                page_content=row.text,
+                metadata={
+                    "source": row.source,
+                    "page": (row.page_num or 1) - 1,
+                    "doc_id": row.document_id,
+                },
+            )
+        )
+    return docs
+
+
+def _empty_intelligence_payload() -> dict:
+    return {
+        "document_type": None,
+        "summary": "",
+        "entities": {
+            "dates": [],
+            "people": [],
+            "organizations": [],
+            "amounts": [],
+            "locations": [],
+            "obligations": [],
+        },
+        "risks": [],
+        "suggested_questions": [],
+    }
+
+
+_RISK_CATEGORIES = {
+    "liability",
+    "termination",
+    "penalty",
+    "confidentiality",
+    "indemnity",
+    "compliance",
+    "financial",
+    "other",
+}
+_RISK_SEVERITIES = {"low", "medium", "high"}
+
+
+def _normalize_intelligence(data: dict, max_page: int | None) -> dict:
+    """Coerce raw LLM JSON into our strict shape so the UI can rely on it."""
+
+    out = _empty_intelligence_payload()
+
+    doc_type = data.get("document_type")
+    if isinstance(doc_type, str) and doc_type.strip():
+        out["document_type"] = doc_type.strip()[:120]
+
+    summary = data.get("summary")
+    if isinstance(summary, str):
+        out["summary"] = summary.strip()[:4000]
+
+    raw_entities = data.get("entities") or {}
+    if isinstance(raw_entities, dict):
+        for key in out["entities"].keys():
+            out["entities"][key] = [
+                str(v).strip()[:240]
+                for v in (raw_entities.get(key) or [])
+                if isinstance(v, (str, int, float)) and str(v).strip()
+            ][:20]
+
+    raw_risks = data.get("risks") or []
+    if isinstance(raw_risks, list):
+        for risk in raw_risks[:30]:
+            if not isinstance(risk, dict):
+                continue
+            phrase = str(risk.get("phrase") or "").strip()
+            if not phrase:
+                continue
+            category = str(risk.get("category") or "other").strip().lower()
+            if category not in _RISK_CATEGORIES:
+                category = "other"
+            severity = str(risk.get("severity") or "medium").strip().lower()
+            if severity not in _RISK_SEVERITIES:
+                severity = "medium"
+            page = risk.get("page")
+            try:
+                page_int = int(page) if page is not None else None
+            except (TypeError, ValueError):
+                page_int = None
+            if page_int is not None and max_page is not None:
+                if page_int < 1 or page_int > max_page:
+                    page_int = None
+            context = str(risk.get("context") or "").strip()[:240]
+            out["risks"].append({
+                "phrase": phrase[:240],
+                "category": category,
+                "context": context,
+                "page": page_int,
+                "severity": severity,
+            })
+
+    raw_qs = data.get("suggested_questions") or []
+    if isinstance(raw_qs, list):
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for q in raw_qs:
+            if not isinstance(q, (str, int, float)):
+                continue
+            t = str(q).strip()
+            if not t:
+                continue
+            if not t.endswith("?"):
+                t = t.rstrip(".") + "?"
+            key = t.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(t[:300])
+            if len(cleaned) >= 5:
+                break
+        out["suggested_questions"] = cleaned
+
+    return out
+
+
+async def generate_document_intelligence(
+    user_id: str,
+    doc_id: str,
+    filename: str,
+    page_count: int | None = None,
+) -> dict:
+    """Run the LLM intelligence pass for a single document.
+
+    Returns the structured payload dict. Raises RuntimeError on hard failures
+    (missing LLM credentials, no extractable text) so the worker can record
+    the error message on the document row.
+    """
+    chunks = _sample_chunks_for_intelligence(user_id, doc_id)
+    if not chunks:
+        raise RuntimeError(
+            "No indexed text available for intelligence — document may be empty."
+        )
+
+    context = _format_context(chunks)
+    if INTEL_MAX_CONTEXT_CHARS > 0 and len(context) > INTEL_MAX_CONTEXT_CHARS:
+        context = context[:INTEL_MAX_CONTEXT_CHARS]
+
+    require_llm_credentials()
+    llm = get_llm(streaming=False, temperature=0.1)
+    chain = _INTEL_PROMPT | llm
+
+    result = await chain.ainvoke({"filename": filename, "context": context})
+    raw_text = getattr(result, "content", "") or ""
+
+    try:
+        data = _parse_llm_json_object(raw_text)
+    except Exception as exc:
+        logger.warning(
+            "Intelligence JSON parse failed for doc=%s: %s",
+            doc_id,
+            type(exc).__name__,
+        )
+        # Fall back to a summary-only payload rather than failing the whole
+        # job. The user still gets something useful, and the queue won't
+        # retry the LLM call.
+        return {
+            **_empty_intelligence_payload(),
+            "summary": raw_text.strip()[:2000]
+            or "Could not parse structured intelligence for this document.",
+        }
+
+    return _normalize_intelligence(data, max_page=page_count)

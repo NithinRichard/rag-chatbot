@@ -15,6 +15,14 @@ export interface UploadResponse {
   status: string;
 }
 
+export type IntelligenceStatus =
+  | "pending"
+  | "processing"
+  | "ready"
+  | "failed"
+  | "not_started"
+  | "skipped";
+
 export interface DocumentOut {
   id: string;
   filename: string;
@@ -25,7 +33,53 @@ export interface DocumentOut {
   char_count: number | null;
   indexed_chunks: number;
   total_chunks: number | null;
+  intelligence_status: IntelligenceStatus;
   created_at: string;
+}
+
+export interface DocumentEntities {
+  dates: string[];
+  people: string[];
+  organizations: string[];
+  amounts: string[];
+  locations: string[];
+  obligations: string[];
+}
+
+export type RiskCategory =
+  | "liability"
+  | "termination"
+  | "penalty"
+  | "confidentiality"
+  | "indemnity"
+  | "compliance"
+  | "financial"
+  | "other";
+
+export type RiskSeverity = "low" | "medium" | "high";
+
+export interface RiskFlag {
+  phrase: string;
+  category: RiskCategory;
+  context: string;
+  page: number | null;
+  severity: RiskSeverity;
+}
+
+export interface DocumentIntelligencePayload {
+  summary: string;
+  entities: DocumentEntities;
+  risks: RiskFlag[];
+  suggested_questions: string[];
+  document_type: string | null;
+}
+
+export interface DocumentIntelligenceOut {
+  doc_id: string;
+  filename: string;
+  status: IntelligenceStatus;
+  error_message: string | null;
+  payload: DocumentIntelligencePayload | null;
 }
 
 export interface ChatSource {
@@ -401,6 +455,28 @@ export async function fetchDocumentPdf(
     );
   }
   return res.blob();
+}
+
+export async function getDocumentIntelligence(
+  token: string,
+  docId: string
+): Promise<DocumentIntelligenceOut> {
+  const res = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(docId)}/intelligence`,
+    { headers: authHeader(token) }
+  );
+  return handle<DocumentIntelligenceOut>(res);
+}
+
+export async function retryDocumentIntelligence(
+  token: string,
+  docId: string
+): Promise<DocumentIntelligenceOut> {
+  const res = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(docId)}/intelligence/retry`,
+    { method: "POST", headers: authHeader(token) }
+  );
+  return handle<DocumentIntelligenceOut>(res);
 }
 
 export async function deleteDocument(token: string, docId: string): Promise<void> {

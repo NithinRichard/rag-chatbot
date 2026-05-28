@@ -30,9 +30,67 @@ class DocumentOut(BaseModel):
     char_count: int | None = None
     indexed_chunks: int
     total_chunks: int | None = None
+    intelligence_status: str = "pending"
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class DocumentEntities(BaseModel):
+    """Named entities extracted from a document."""
+
+    dates: list[str] = Field(default_factory=list)
+    people: list[str] = Field(default_factory=list)
+    organizations: list[str] = Field(default_factory=list)
+    amounts: list[str] = Field(default_factory=list)
+    locations: list[str] = Field(default_factory=list)
+    obligations: list[str] = Field(default_factory=list)
+
+
+class RiskFlag(BaseModel):
+    """A flagged risk phrase found in the document."""
+
+    phrase: str
+    category: Literal[
+        "liability",
+        "termination",
+        "penalty",
+        "confidentiality",
+        "indemnity",
+        "compliance",
+        "financial",
+        "other",
+    ] = "other"
+    context: str = ""
+    page: int | None = None
+    severity: Literal["low", "medium", "high"] = "medium"
+
+
+class DocumentIntelligencePayload(BaseModel):
+    """Structured intelligence content emitted by the LLM."""
+
+    summary: str = ""
+    entities: DocumentEntities = Field(default_factory=DocumentEntities)
+    risks: list[RiskFlag] = Field(default_factory=list)
+    suggested_questions: list[str] = Field(default_factory=list)
+    document_type: str | None = None
+
+
+class DocumentIntelligenceOut(BaseModel):
+    """Wire format for the /documents/{id}/intelligence endpoint."""
+
+    doc_id: str
+    filename: str
+    status: Literal[
+        "pending",
+        "processing",
+        "ready",
+        "failed",
+        "not_started",
+        "skipped",
+    ]
+    error_message: str | None = None
+    payload: DocumentIntelligencePayload | None = None
 
 
 class DocumentUpdate(BaseModel):

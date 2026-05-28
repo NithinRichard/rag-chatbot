@@ -1,8 +1,32 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
-import { Loader2 } from "lucide-react";
+import { AlertCircle, Loader2 } from "lucide-react";
+import { motion } from "framer-motion";
 import { AuthShell } from "../components/AuthShell";
+import { AuthField } from "../components/AuthField";
 import { useAuth } from "../lib/auth";
+
+type Strength = "empty" | "weak" | "okay" | "strong";
+
+function scorePassword(pw: string): Strength {
+  if (!pw) return "empty";
+  let score = 0;
+  if (pw.length >= 8) score++;
+  if (pw.length >= 12) score++;
+  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score++;
+  if (/\d/.test(pw)) score++;
+  if (/[^A-Za-z0-9]/.test(pw)) score++;
+  if (score <= 2) return "weak";
+  if (score <= 3) return "okay";
+  return "strong";
+}
+
+const STRENGTH_META: Record<Strength, { label: string; pct: number; tone: string }> = {
+  empty: { label: "—", pct: 0, tone: "var(--color-border)" },
+  weak: { label: "Weak", pct: 33, tone: "var(--color-danger)" },
+  okay: { label: "Okay", pct: 66, tone: "var(--color-ink-muted)" },
+  strong: { label: "Strong", pct: 100, tone: "var(--color-ink)" },
+};
 
 export function RegisterPage() {
   const { token, register } = useAuth();
@@ -11,6 +35,9 @@ export function RegisterPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const strength = useMemo(() => scorePassword(password), [password]);
+  const strengthMeta = STRENGTH_META[strength];
 
   if (token) return <Navigate to="/" replace />;
 
@@ -39,36 +66,80 @@ export function RegisterPage() {
       title="Create your vault"
       subtitle="Your documents stay private to your account."
     >
-      <form onSubmit={handleSubmit} className="flex flex-col gap-5">
-        <Field
+      <form onSubmit={handleSubmit} className="flex flex-col gap-5" noValidate>
+        <AuthField
           label="Email"
           type="email"
           autoComplete="email"
           value={email}
           onChange={setEmail}
+          placeholder="you@team.com"
         />
-        <Field
-          label="Password (min 8 chars)"
-          type="password"
-          autoComplete="new-password"
-          value={password}
-          onChange={setPassword}
-          minLength={8}
-        />
+        <div>
+          <AuthField
+            label="Password"
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            onChange={setPassword}
+            minLength={8}
+            hint="Minimum 8 characters."
+          />
+          {/* Animated strength meter */}
+          <div className="mt-3 flex items-center gap-3">
+            <div
+              className="flex-1 h-[3px] bg-[var(--color-border)] overflow-hidden"
+              style={{ borderRadius: 999 }}
+              aria-hidden
+            >
+              <motion.div
+                className="h-full"
+                animate={{ width: `${strengthMeta.pct}%` }}
+                transition={{ duration: 0.25, ease: "easeOut" }}
+                style={{ backgroundColor: strengthMeta.tone }}
+              />
+            </div>
+            <span
+              className="font-mono text-[10px] uppercase tracking-[0.18em] min-w-[44px] text-right"
+              style={{
+                color:
+                  strength === "empty"
+                    ? "var(--color-ink-muted)"
+                    : strengthMeta.tone,
+              }}
+              aria-live="polite"
+            >
+              {strengthMeta.label}
+            </span>
+          </div>
+        </div>
 
         {error && (
-          <p
-            className="font-mono text-[11px] uppercase tracking-wide text-[var(--color-danger)]"
+          <motion.div
+            initial={{ opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
             role="alert"
+            className="flex items-start gap-2 border border-[color-mix(in_srgb,var(--color-danger)_40%,transparent)] bg-[color-mix(in_srgb,var(--color-danger)_8%,transparent)] px-3 py-2.5"
+            style={{ borderRadius: 6 }}
           >
-            {error}
-          </p>
+            <AlertCircle
+              size={13}
+              strokeWidth={1.5}
+              className="mt-0.5 shrink-0 text-[var(--color-danger)]"
+              aria-hidden
+            />
+            <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--color-danger)] leading-snug">
+              {error}
+            </p>
+          </motion.div>
         )}
 
-        <button
+        <motion.button
           type="submit"
           disabled={isSubmitting}
-          className="btn-primary mt-2 justify-between"
+          whileHover={isSubmitting ? undefined : { y: -1 }}
+          whileTap={isSubmitting ? undefined : { scale: 0.98 }}
+          className="btn-primary mt-2 justify-between w-full"
         >
           {isSubmitting ? (
             <>
@@ -81,13 +152,13 @@ export function RegisterPage() {
               <span aria-hidden>→</span>
             </>
           )}
-        </button>
+        </motion.button>
 
-        <p className="mt-2 font-serif text-sm text-[var(--color-ink-muted)]">
+        <p className="mt-2 font-serif text-sm text-[var(--color-ink-muted)] text-center">
           Already have one?{" "}
           <Link
             to="/login"
-            className="text-ink underline underline-offset-4 decoration-[var(--color-border)] hover:decoration-[var(--color-ink)]"
+            className="text-ink underline underline-offset-4 decoration-[var(--color-border)] hover:decoration-[var(--color-ink)] transition-colors"
           >
             Sign in
           </Link>
@@ -95,40 +166,5 @@ export function RegisterPage() {
         </p>
       </form>
     </AuthShell>
-  );
-}
-
-interface FieldProps {
-  label: string;
-  type: string;
-  autoComplete?: string;
-  value: string;
-  onChange: (v: string) => void;
-  minLength?: number;
-}
-
-function Field({
-  label,
-  type,
-  autoComplete,
-  value,
-  onChange,
-  minLength,
-}: FieldProps) {
-  return (
-    <label className="block">
-      <span className="font-mono text-[10px] tracking-widest uppercase text-[var(--color-ink-muted)]">
-        {label}
-      </span>
-      <input
-        type={type}
-        required
-        autoComplete={autoComplete}
-        minLength={minLength}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="mt-2 w-full bg-transparent border-0 border-b border-[var(--color-border)] pb-2 text-base outline-none focus:border-ink transition-colors text-ink"
-      />
-    </label>
   );
 }

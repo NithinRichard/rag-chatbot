@@ -29,6 +29,7 @@ from .routes_api_keys import router as api_keys_router
 from .routes_admin import router as admin_router
 from .routes_password_reset import router as password_reset_router
 from .schemas import UserCreate, UserRead, UserUpdate
+from .email_service import warn_resend_config
 from .services import warmup_embeddings
 from .llm_provider import active_model, active_provider
 
@@ -55,6 +56,7 @@ def _parse_origins(raw: str | None) -> list[str]:
 async def lifespan(app: FastAPI):
     logger.info("Startup: running database migrations")
     await run_migrations()
+    warn_resend_config()
     skip_warm = os.getenv("SKIP_EMBEDDING_WARMUP", "").strip().lower() in (
         "1",
         "true",

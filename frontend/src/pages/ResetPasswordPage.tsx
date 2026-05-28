@@ -1,6 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
+import { motion } from "framer-motion";
+import { AuthShell } from "../components/AuthShell";
+import { AuthField } from "../components/AuthField";
 import { API_BASE } from "../lib/api";
+
+const easeOut = [0.22, 1, 0.36, 1] as const;
 
 function extractDetail(data: unknown): string {
   if (data && typeof data === "object" && "detail" in data) {
@@ -19,6 +25,28 @@ function extractDetail(data: unknown): string {
   return "Something went wrong. The link may have expired.";
 }
 
+type Strength = "empty" | "weak" | "okay" | "strong";
+
+function scorePassword(pw: string): Strength {
+  if (!pw) return "empty";
+  let score = 0;
+  if (pw.length >= 8) score++;
+  if (pw.length >= 12) score++;
+  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score++;
+  if (/\d/.test(pw)) score++;
+  if (/[^A-Za-z0-9]/.test(pw)) score++;
+  if (score <= 2) return "weak";
+  if (score <= 3) return "okay";
+  return "strong";
+}
+
+const STRENGTH_META: Record<Strength, { label: string; pct: number; tone: string }> = {
+  empty: { label: "—", pct: 0, tone: "var(--color-border)" },
+  weak: { label: "Weak", pct: 33, tone: "var(--color-danger)" },
+  okay: { label: "Okay", pct: 66, tone: "var(--color-ink-muted)" },
+  strong: { label: "Strong", pct: 100, tone: "var(--color-ink)" },
+};
+
 export default function ResetPasswordPage() {
   const [searchParams] = useSearchParams();
   const token = searchParams.get("token") ?? "";
@@ -26,29 +54,49 @@ export default function ResetPasswordPage() {
 
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">(
+    "idle"
+  );
   const [errorMsg, setErrorMsg] = useState("");
 
-  // No token in URL — show a clear message
+  const strength = useMemo(() => scorePassword(password), [password]);
+  const strengthMeta = STRENGTH_META[strength];
+
   if (!token) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4">
-        <div className="w-full max-w-sm rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 text-center">
-          <p className="text-sm text-zinc-700 dark:text-zinc-300 font-medium">
-            Invalid or missing reset link.
+      <AuthShell
+        title="Invalid link"
+        subtitle="This reset link is missing or malformed."
+      >
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, ease: easeOut }}
+          className="flex flex-col items-center gap-5 py-2"
+          role="alert"
+        >
+          <AlertCircle
+            size={40}
+            strokeWidth={1.5}
+            className="text-[var(--color-danger)]"
+            aria-hidden
+          />
+          <p className="font-serif text-sm text-[var(--color-ink-muted)] text-center leading-relaxed">
+            Request a fresh reset link from your email.
           </p>
           <Link
             to="/forgot-password"
-            className="mt-4 inline-block text-sm underline underline-offset-4 text-zinc-900 dark:text-zinc-100"
+            className="btn-primary w-full justify-between"
           >
-            Request a new one
+            <span>Request new link</span>
+            <span aria-hidden>→</span>
           </Link>
-        </div>
-      </div>
+        </motion.div>
+      </AuthShell>
     );
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setErrorMsg("");
 
@@ -83,105 +131,129 @@ export default function ResetPasswordPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4">
-      <div className="w-full max-w-sm">
-        <div className="mb-8 text-center">
-          <h1 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-            Set new password
-          </h1>
-          <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
-            Choose a strong password for your account.
-          </p>
-        </div>
-
-        {status === "done" ? (
-          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 text-center">
-            <div className="text-3xl mb-3">✅</div>
-            <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-              Password updated!
-            </p>
-            <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-              Redirecting you to login…
+    <AuthShell
+      title="Set new password"
+      subtitle="Choose a strong password for your account."
+    >
+      {status === "done" ? (
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, ease: easeOut }}
+          className="flex flex-col items-center gap-5 py-2"
+        >
+          <CheckCircle2
+            size={44}
+            strokeWidth={1.5}
+            className="text-[var(--color-accent)]"
+            aria-hidden
+          />
+          <div className="text-center">
+            <p className="font-serif text-[16px] text-ink">Password updated</p>
+            <p className="mt-2 font-serif text-sm text-[var(--color-ink-muted)]">
+              Redirecting you to sign in…
             </p>
           </div>
-        ) : (
-          <form
-            onSubmit={handleSubmit}
-            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4"
-          >
-            <div>
-              <label
-                htmlFor="password"
-                className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1.5"
+        </motion.div>
+      ) : (
+        <form onSubmit={handleSubmit} className="flex flex-col gap-5" noValidate>
+          <div>
+            <AuthField
+              label="New password"
+              type="password"
+              autoComplete="new-password"
+              value={password}
+              onChange={setPassword}
+              minLength={8}
+              hint="Minimum 8 characters."
+            />
+            <div className="mt-3 flex items-center gap-3">
+              <div
+                className="flex-1 h-[3px] bg-[var(--color-border)] overflow-hidden"
+                style={{ borderRadius: 999 }}
+                aria-hidden
               >
-                New password
-              </label>
-              <input
-                id="password"
-                type="password"
-                required
-                autoFocus
-                minLength={8}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Min. 8 characters"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700
-                           bg-zinc-50 dark:bg-zinc-800 px-3 py-2 text-sm
-                           text-zinc-900 dark:text-zinc-100
-                           placeholder:text-zinc-400 dark:placeholder:text-zinc-500
-                           focus:outline-none focus:ring-2 focus:ring-zinc-900 dark:focus:ring-zinc-100"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="confirm"
-                className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1.5"
+                <motion.div
+                  className="h-full"
+                  animate={{ width: `${strengthMeta.pct}%` }}
+                  transition={{ duration: 0.25, ease: "easeOut" }}
+                  style={{ backgroundColor: strengthMeta.tone }}
+                />
+              </div>
+              <span
+                className="font-mono text-[10px] uppercase tracking-[0.18em] min-w-[44px] text-right"
+                style={{
+                  color:
+                    strength === "empty"
+                      ? "var(--color-ink-muted)"
+                      : strengthMeta.tone,
+                }}
+                aria-live="polite"
               >
-                Confirm password
-              </label>
-              <input
-                id="confirm"
-                type="password"
-                required
-                value={confirm}
-                onChange={(e) => setConfirm(e.target.value)}
-                placeholder="Repeat password"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700
-                           bg-zinc-50 dark:bg-zinc-800 px-3 py-2 text-sm
-                           text-zinc-900 dark:text-zinc-100
-                           placeholder:text-zinc-400 dark:placeholder:text-zinc-500
-                           focus:outline-none focus:ring-2 focus:ring-zinc-900 dark:focus:ring-zinc-100"
-              />
+                {strengthMeta.label}
+              </span>
             </div>
+          </div>
 
-            {(errorMsg || status === "error") && (
-              <p className="text-sm text-red-500">
+          <AuthField
+            label="Confirm password"
+            type="password"
+            autoComplete="new-password"
+            value={confirm}
+            onChange={setConfirm}
+            minLength={8}
+          />
+
+          {(errorMsg || status === "error") && (
+            <motion.div
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              role="alert"
+              className="flex items-start gap-2 border border-[color-mix(in_srgb,var(--color-danger)_40%,transparent)] bg-[color-mix(in_srgb,var(--color-danger)_8%,transparent)] px-3 py-2.5"
+              style={{ borderRadius: 6 }}
+            >
+              <AlertCircle
+                size={13}
+                strokeWidth={1.5}
+                className="mt-0.5 shrink-0 text-[var(--color-danger)]"
+                aria-hidden
+              />
+              <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--color-danger)] leading-snug">
                 {errorMsg || "Something went wrong. Please try again."}
               </p>
+            </motion.div>
+          )}
+
+          <motion.button
+            type="submit"
+            disabled={status === "loading"}
+            whileHover={status === "loading" ? undefined : { y: -1 }}
+            whileTap={status === "loading" ? undefined : { scale: 0.98 }}
+            className="btn-primary mt-2 justify-between w-full"
+          >
+            {status === "loading" ? (
+              <>
+                <Loader2 size={12} strokeWidth={1.5} className="animate-spin" />
+                <span>Updating…</span>
+              </>
+            ) : (
+              <>
+                <span>Update password</span>
+                <span aria-hidden>→</span>
+              </>
             )}
+          </motion.button>
 
-            <button
-              type="submit"
-              disabled={status === "loading"}
-              className="w-full rounded-lg bg-zinc-900 dark:bg-zinc-100
-                         text-white dark:text-zinc-900 text-sm font-semibold
-                         py-2.5 transition hover:opacity-90 disabled:opacity-50"
+          <p className="font-serif text-sm text-[var(--color-ink-muted)] text-center">
+            <Link
+              to="/forgot-password"
+              className="text-ink underline underline-offset-4 decoration-[var(--color-border)] hover:decoration-[var(--color-ink)] transition-colors"
             >
-              {status === "loading" ? "Updating…" : "Update password"}
-            </button>
-
-            <p className="text-center text-sm text-zinc-500 dark:text-zinc-400">
-              <Link
-                to="/forgot-password"
-                className="text-zinc-900 dark:text-zinc-100 underline underline-offset-4"
-              >
-                Request a new link
-              </Link>
-            </p>
-          </form>
-        )}
-      </div>
-    </div>
+              Request a new link
+            </Link>
+          </p>
+        </form>
+      )}
+    </AuthShell>
   );
 }
