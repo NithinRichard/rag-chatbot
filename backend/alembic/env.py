@@ -25,10 +25,13 @@ if config.config_file_name is not None:
 
 
 def _get_url() -> str:
-    url = os.getenv(
-        "DATABASE_URL",
-        "postgresql+asyncpg://rag:rag@localhost:5432/rag",
-    )
+    # Must come from the environment — do not hardcode credentials (secret scanners).
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        raise RuntimeError(
+            "DATABASE_URL is not set. Export it or run via docker compose "
+            "(which injects it for the backend/worker containers)."
+        )
     # Alembic autogenerate/online uses whatever driver we hand it; asyncpg is
     # fine for the async runner path below.
     return url

@@ -42,6 +42,8 @@ services:
       - ./backend/.env
     environment:
       DATA_DIR: /app/data
+      # Credentials come from compose vars (defaults are local-dev only).
+      # Do not hard-code user:password@ literals — secret scanners flag those.
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/${POSTGRES_DB:-rag}
       REDIS_URL: redis://redis:6379/0
       INDEXING_QUEUE_NAME: document-indexing

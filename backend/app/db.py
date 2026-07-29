@@ -11,10 +11,14 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+asyncpg://rag:rag@localhost:5432/rag",
-)
+# Never embed user:password@ in source — GitHub secret scanning flags it.
+# Compose injects DATABASE_URL for containers; host runs use backend/.env.
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is not set. Copy backend/.env.example to backend/.env "
+        "(or rely on docker compose, which injects it)."
+    )
 
 # Derive async URL (asyncpg) and sync URL (psycopg2) from whatever driver
 # is specified in DATABASE_URL — works regardless of which driver was set.
