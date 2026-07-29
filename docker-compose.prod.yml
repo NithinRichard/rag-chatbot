@@ -3,19 +3,35 @@
 # Production override. Apply with:
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 #
+# REQUIRED: create a `.env` file next to this compose file (repo root) with:
+#   POSTGRES_PASSWORD=<strong random password>
+# Compose refuses to start (`:?` syntax below) if it is missing or empty.
+# Optionally override POSTGRES_USER / POSTGRES_DB there too.
+#
+# NOTE for existing deployments: Postgres only reads POSTGRES_PASSWORD when the
+# data volume is first initialized. If you already deployed with the old dev
+# default, change the password in-place first:
+#   docker compose exec postgres psql -U rag -c "ALTER USER rag PASSWORD '<new password>';"
+# then set POSTGRES_PASSWORD in .env and re-up.
+#
 # What this changes vs the base compose file:
-#   1. Closes Postgres (5432) and Redis (6379/6380) to the public internet.
-#      They stay reachable inside the docker network only.
-#   2. Tightens restart policy to `always` (survive panic + reboot).
-#   3. Adds JSON log rotation so /var/lib/docker/containers/* can't fill the
-#      40 GB Oracle disk over weeks of uptime.
-#   4. Replaces dev-default Postgres credentials with values from .env.
+#   1. Closes Postgres (5432), Redis (6379/6380) AND the raw backend API (8000)
+#      to the public internet. All traffic goes through the frontend Nginx.
+#   2. Requires a non-default Postgres password via the root .env file.
+#   3. Sets ENV=production (disables Swagger /docs and ReDoc).
+#   4. Tightens restart policy to `always` (survive panic + reboot).
+#   5. Adds JSON log rotation so /var/lib/docker/containers/* can't fill the
+#      disk over weeks of uptime.
 # ----------------------------------------------------------------------------
 
 services:
   postgres:
     # Override the base compose `ports:` list to empty — internal-only.
     ports: !reset []
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the repo-root .env file (do not use the dev default)}
+      POSTGRES_DB: ${POSTGRES_DB:-rag}
     restart: always
     logging:
       driver: json-file
@@ -33,6 +49,11 @@ services:
         max-file: "5"
 
   backend:
+    # Internal-only: Nginx in the frontend container proxies /api → backend.
+    ports: !reset []
+    environment:
+      ENV: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the repo-root .env file}@postgres:5432/${POSTGRES_DB:-rag}
     restart: always
     logging:
       driver: json-file
@@ -41,6 +62,9 @@ services:
         max-file: "10"
 
   worker:
+    environment:
+      ENV: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the repo-root .env file}@postgres:5432/${POSTGRES_DB:-rag}
     restart: always
     logging:
       driver: json-file

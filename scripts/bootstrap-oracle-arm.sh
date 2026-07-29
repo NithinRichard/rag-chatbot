@@ -133,6 +133,23 @@ else
   echo
 fi
 
+# ── 5b. repo-root .env — Postgres credentials for docker compose ──────────────
+ROOT_ENV_FILE="$APP_DIR/.env"
+if [[ -f "$ROOT_ENV_FILE" ]] && grep -q '^POSTGRES_PASSWORD=' "$ROOT_ENV_FILE"; then
+  warn "Repo-root .env with POSTGRES_PASSWORD already exists — leaving in place."
+else
+  say "Generating repo-root .env with a strong Postgres password…"
+  POSTGRES_PASSWORD=$(openssl rand -hex 24)
+  {
+    echo "POSTGRES_USER=rag"
+    echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+    echo "POSTGRES_DB=rag"
+  } >> "$ROOT_ENV_FILE"
+  chown "$APP_USER":"$APP_USER" "$ROOT_ENV_FILE"
+  chmod 600 "$ROOT_ENV_FILE"
+  ok "Repo-root .env created (POSTGRES_PASSWORD regenerated)"
+fi
+
 # ── 6. docker compose up (with prod override) ─────────────────────────────────
 cd "$APP_DIR"
 COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.prod.yml)
@@ -140,10 +157,10 @@ say "Building images (first run can take 10–15 min on ARM CPU)…"
 docker compose "${COMPOSE_FILES[@]}" pull --quiet || true
 docker compose "${COMPOSE_FILES[@]}" up -d --build
 
-# ── 7. wait for backend health ────────────────────────────────────────────────
-say "Waiting for backend /api/health to go green…"
+# ── 7. wait for backend health (via the Nginx proxy — :8000 is not public) ────
+say "Waiting for /api/health to go green (through frontend proxy)…"
 for i in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:8000/api/health" >/dev/null 2>&1; then
+  if curl -fsS "http://127.0.0.1:${APP_PORT}/api/health" >/dev/null 2>&1; then
     ok  "Backend healthy after ${i}× 5s"
     break
   fi
@@ -156,8 +173,7 @@ ok "Deployment complete."
 echo
 echo "Public IP:  $(curl -fsSL https://api.ipify.org || echo 'unknown')"
 echo "App URL:    http://$(curl -fsSL https://api.ipify.org || echo '<vm-ip>'):${APP_PORT}"
-echo "API URL:    http://$(curl -fsSL https://api.ipify.org || echo '<vm-ip>'):8000"
-echo "Health:     curl http://localhost:8000/api/health"
+echo "Health:     curl http://localhost:${APP_PORT}/api/health"
 echo
 echo "Logs:       cd $APP_DIR && docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f backend worker"
 echo "Stop:       cd $APP_DIR && docker compose -f docker-compose.yml -f docker-compose.prod.yml down"

@@ -30,18 +30,18 @@ import { generateExecutiveBrief, apiRequestVerificationToken, type Conversation 
 import { Loader2 } from "lucide-react";
 
 export function DashboardPage() {
-  const { user, logout, token } = useAuth();
-  const navigate = useNavigate();
-  const toast = useToast();
-  const [params, setParams] = useSearchParams();
-  const { data: documents } = useDocuments();
-  const { data: stats } = useStats();
-  const { data: conversations = [], isLoading: convsLoading } = useConversations();
-  const { theme, toggle: toggleTheme } = useTheme();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState<Conversation | null>(null);
-  const [briefPending, setBriefPending] = useState(false);
+  // Only one hook here — the verify gate and the full dashboard live in
+  // separate components so switching between them never changes hook order.
+  const { user } = useAuth();
+  if (user && !user.is_verified) {
+    return <VerifyEmailGate />;
+  }
+  return <DashboardContent />;
+}
 
+function VerifyEmailGate() {
+  const { user, logout, refreshUser } = useAuth();
+  const toast = useToast();
   const [isResending, setIsResending] = useState(false);
   const [cooldown, setCooldown] = useState(0);
 
@@ -50,6 +50,14 @@ export function DashboardPage() {
     const timer = setTimeout(() => setCooldown(cooldown - 1), 1000);
     return () => clearTimeout(timer);
   }, [cooldown]);
+
+  // The verification link usually opens in another tab. When the user comes
+  // back to this one, refetch so the gate lifts without a manual refresh.
+  useEffect(() => {
+    const onFocus = () => void refreshUser();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshUser]);
 
   const handleResendVerification = async () => {
     if (!user?.email || cooldown > 0) return;
@@ -65,8 +73,7 @@ export function DashboardPage() {
     }
   };
 
-  if (user && !user.is_verified) {
-    return (
+  return (
       <div className="min-h-screen w-full flex items-center justify-center p-6 bg-[var(--color-bg)]">
         <div className="absolute inset-0 grid-bg opacity-40" aria-hidden />
         <motion.div
@@ -80,7 +87,7 @@ export function DashboardPage() {
 
           <h1 className="font-serif text-3xl tracking-tight text-ink">Verify your email</h1>
           <p className="mt-4 font-serif text-sm text-[var(--color-ink-muted)] leading-relaxed">
-            We've sent a verification link to <strong className="text-ink">{user.email}</strong>. 
+            We've sent a verification link to <strong className="text-ink">{user?.email}</strong>. 
             Please check your inbox and click the link to activate your account.
           </p>
 
@@ -116,8 +123,21 @@ export function DashboardPage() {
           </p>
         </motion.div>
       </div>
-    );
-  }
+  );
+}
+
+function DashboardContent() {
+  const { user, logout, token } = useAuth();
+  const navigate = useNavigate();
+  const toast = useToast();
+  const [params, setParams] = useSearchParams();
+  const { data: documents } = useDocuments();
+  const { data: stats } = useStats();
+  const { data: conversations = [], isLoading: convsLoading } = useConversations();
+  const { theme, toggle: toggleTheme } = useTheme();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<Conversation | null>(null);
+  const [briefPending, setBriefPending] = useState(false);
 
   const activeConvId = params.get("conv");
   const urlSearchAll = params.get("all") === "1";

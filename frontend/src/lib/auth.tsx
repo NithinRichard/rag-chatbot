@@ -15,6 +15,8 @@ interface AuthState {
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string) => Promise<void>;
   logout: () => void;
+  /** Re-fetch the current user (e.g. after email verification flips is_verified). */
+  refreshUser: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -77,9 +79,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
   }, []);
 
+  const refreshUser = useCallback(async () => {
+    if (!token) return;
+    try {
+      const me = await apiMe(token);
+      setUser(me);
+    } catch {
+      // Token no longer valid — fall back to logged-out state.
+      localStorage.removeItem(STORAGE_KEY);
+      setToken(null);
+      setUser(null);
+    }
+  }, [token]);
+
   return (
     <AuthContext.Provider
-      value={{ token, user, isLoading, login, register, logout }}
+      value={{ token, user, isLoading, login, register, logout, refreshUser }}
     >
       {children}
     </AuthContext.Provider>

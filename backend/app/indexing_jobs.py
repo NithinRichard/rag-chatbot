@@ -4,9 +4,11 @@ import asyncio
 import logging
 import uuid
 
+from sqlalchemy import text
+
 from .db import AsyncSessionLocal
 from .models_db import Document, User
-from .quotas import decrement_storage
+from .quotas import decrement_document_count, decrement_storage
 from .services import (
     EmptyPDFError,
     PDFTooLargeError,
@@ -219,13 +221,26 @@ async def _mark_document_failed(
     upload_bytes: int,
     message: str,
 ) -> None:
+    """Mark a document failed and release everything it reserved.
+
+    A failed document keeps its row (so the user can see the error) but must
+    not consume quota: give back the document slot and storage bytes, and
+    purge any chunks written before the failure so they don't orphan.
+    The DELETE /documents route skips the count decrement for failed docs.
+    """
     async with AsyncSessionLocal() as session:
         document = await session.get(Document, doc_id)
         user = await session.get(User, user_id)
         if document is not None:
             document.status = "failed"
             document.error_message = message
-        if user is not None and upload_bytes > 0:
-            decrement_storage(user, upload_bytes)
+        if user is not None:
+            decrement_document_count(user)
+            if upload_bytes > 0:
+                decrement_storage(user, upload_bytes)
+        await session.execute(
+            text("DELETE FROM chunks WHERE document_id = :doc_id"),
+            {"doc_id": doc_id},
+        )
         await session.commit()
     logger.warning("RQ indexing failed doc=%s detail=%s", doc_id, message)

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -20,12 +20,17 @@ type VerifyStatus = "verifying" | "success" | "error" | "resend_sent";
 export function VerifyEmailPage() {
   const [searchParams] = useSearchParams();
   const token = searchParams.get("token");
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
 
   const [status, setStatus] = useState<VerifyStatus>("verifying");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [emailInput, setEmailInput] = useState("");
   const [isSubmittingResend, setIsSubmittingResend] = useState(false);
+
+  // Keep the latest refreshUser without re-running verification when the
+  // auth token changes (refreshUser is recreated whenever it does).
+  const refreshUserRef = useRef(refreshUser);
+  refreshUserRef.current = refreshUser;
 
   useEffect(() => {
     if (!token) {
@@ -38,7 +43,11 @@ export function VerifyEmailPage() {
 
     apiVerify(token)
       .then(() => {
-        if (isMounted) setStatus("success");
+        if (!isMounted) return;
+        setStatus("success");
+        // Refetch /users/me so is_verified flips and the dashboard unlocks
+        // without a hard refresh.
+        void refreshUserRef.current();
       })
       .catch((err) => {
         if (isMounted) {

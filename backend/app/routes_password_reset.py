@@ -18,7 +18,6 @@ whether an email address exists in the database.
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -26,6 +25,7 @@ from jose import JWTError, jwt
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import func, select
 
+from .auth import JWT_SECRET
 from .db import get_async_session
 from .email_service import send_password_reset_email
 from .models_db import User
@@ -35,8 +35,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-# Reuse the same secret as JWT auth — already validated on startup in auth.py
-_JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
+# Reuse the same secret as JWT auth — validated at startup in auth.py
+_JWT_SECRET = JWT_SECRET
 _RESET_TOKEN_EXPIRE_HOURS = 1
 _RESET_TOKEN_AUDIENCE = "ai-doc-search:password-reset"
 

@@ -42,7 +42,7 @@ services:
       - ./backend/.env
     environment:
       DATA_DIR: /app/data
-      DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/${POSTGRES_DB:-rag}
       REDIS_URL: redis://redis:6379/0
       INDEXING_QUEUE_NAME: document-indexing
       CORS_ORIGINS: "http://localhost:8080,http://localhost:5173,http://localhost:3000"
@@ -72,7 +72,7 @@ services:
       - ./backend/.env
     environment:
       DATA_DIR: /app/data
-      DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/${POSTGRES_DB:-rag}
       REDIS_URL: redis://redis:6379/0
       INDEXING_QUEUE_NAME: document-indexing
       LOG_LEVEL: INFO

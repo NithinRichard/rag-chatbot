@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import AsyncGenerator
 
+from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, Request
 from fastapi_users import BaseUserManager, FastAPIUsers, UUIDIDMixin
 from fastapi_users.authentication import (
@@ -22,12 +23,33 @@ from .models_db import ApiKey, User, get_user_db
 
 logger = logging.getLogger(__name__)
 
-JWT_SECRET = os.getenv("JWT_SECRET", "")
-if not JWT_SECRET or JWT_SECRET == "replace-with-a-long-random-string":
-    logger.warning(
-        "JWT_SECRET is missing or default. Set a strong secret in .env before production."
-    )
-    JWT_SECRET = JWT_SECRET or "dev-secret-change-me"
+# This module is imported before main.py runs load_dotenv(), so load it here
+# to ensure JWT_SECRET from backend/.env is visible for the startup check.
+load_dotenv()
+
+_JWT_PLACEHOLDER_VALUES = {
+    "",
+    "replace-with-a-long-random-string",
+    "dev-secret-change-me",
+    "__JWT_SECRET__",
+}
+_JWT_MIN_LENGTH = 32
+
+
+def _load_jwt_secret() -> str:
+    secret = os.getenv("JWT_SECRET", "").strip()
+    if secret in _JWT_PLACEHOLDER_VALUES or len(secret) < _JWT_MIN_LENGTH:
+        raise RuntimeError(
+            "JWT_SECRET is missing, a known placeholder, or shorter than "
+            f"{_JWT_MIN_LENGTH} characters. Refusing to start with an insecure "
+            "signing key. Generate one with:\n"
+            '  python -c "import secrets; print(secrets.token_hex(32))"\n'
+            "and set it as JWT_SECRET in backend/.env."
+        )
+    return secret
+
+
+JWT_SECRET = _load_jwt_secret()
 
 JWT_LIFETIME_SECONDS = int(os.getenv("JWT_LIFETIME_SECONDS", str(7 * 24 * 3600)))
 ADMIN_EMAILS = {

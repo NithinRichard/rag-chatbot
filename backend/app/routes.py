@@ -518,10 +518,15 @@ async def delete_document(
         except OSError:
             file_size = 0
 
+    # Failed documents already released their quota slot when the indexing
+    # job failed (see indexing_jobs._mark_document_failed) — don't double-count.
+    already_released = document.status == "failed"
+
     await session.delete(document)
-    decrement_document_count(user)
-    if file_size:
-        decrement_storage(user, file_size)
+    if not already_released:
+        decrement_document_count(user)
+        if file_size:
+            decrement_storage(user, file_size)
     await session.commit()
     delete_index(user.id.hex, doc_id)
     return Response(status_code=204)
@@ -992,6 +997,36 @@ async def _expire_subscription_if_needed(user: User, session: AsyncSession) -> N
         await session.refresh(user)
 
 
+async def _find_billing_payment_by_payment_id(
+    session: AsyncSession, payment_id: str
+) -> BillingPayment | None:
+    return (
+        await session.execute(
+            select(BillingPayment).where(BillingPayment.payment_id == payment_id)
+        )
+    ).scalar_one_or_none()
+
+
+def _payment_already_applied(row: BillingPayment | None) -> bool:
+    """A payment row with period_end set has already extended a subscription.
+
+    Replaying it must not re-extend (or worse, regress) subscription_end.
+    """
+    return row is not None and row.period_end is not None
+
+
+def _apply_subscription_upgrade(
+    user: User, status: str, period_end: datetime | None
+) -> None:
+    """Set Pro subscription fields, never moving subscription_end backwards."""
+    user.subscription_tier = "pro"
+    user.subscription_status = status
+    if period_end is not None and (
+        user.subscription_end is None or period_end > user.subscription_end
+    ):
+        user.subscription_end = period_end
+
+
 async def _upsert_billing_payment(
     session: AsyncSession,
     *,
@@ -1189,6 +1224,23 @@ async def billing_confirm(
 ) -> BillingStatus:
     """Activate Pro after Razorpay redirects back with razorpay_payment_id (no webhook required)."""
     payment_id = body.razorpay_payment_id.strip()
+
+    # Idempotency: a payment that already extended a subscription must not be
+    # applied again (double-submit, replay of an old payment_id, etc.).
+    existing = await _find_billing_payment_by_payment_id(session, payment_id)
+    if _payment_already_applied(existing):
+        if existing.user_id != user.id:
+            raise HTTPException(
+                status_code=400,
+                detail="This payment belongs to a different account.",
+            )
+        logger.info(
+            "billing_confirm: payment_id=%s already applied for user=%s — idempotent no-op",
+            payment_id,
+            user.id,
+        )
+        return _billing_status_for_user(user)
+
     try:
         status, period_end, payment = await asyncio.to_thread(
             confirm_razorpay_payment_upgrade,
@@ -1217,9 +1269,7 @@ async def billing_confirm(
         period_end=period_end,
         raw_event=payment,
     )
-    user.subscription_tier = "pro"
-    user.subscription_status = status
-    user.subscription_end = payment_row.period_end or period_end
+    _apply_subscription_upgrade(user, status, payment_row.period_end or period_end)
     await session.commit()
     await session.refresh(user)
     return _billing_status_for_user(user)
@@ -1268,6 +1318,22 @@ async def stripe_webhook(
             if row is not None:
                 status, period_end = subscription_fields_from_event(data)
                 payment_fields = payment_fields_from_event(data)
+
+                # Idempotency: Razorpay retries webhooks; a payment that has
+                # already been applied must not extend the subscription again.
+                webhook_payment_id = payment_fields["payment_id"]
+                if webhook_payment_id:
+                    existing = await _find_billing_payment_by_payment_id(
+                        session, str(webhook_payment_id)
+                    )
+                    if _payment_already_applied(existing):
+                        logger.info(
+                            "Razorpay webhook duplicate ignored payment_id=%s user=%s",
+                            webhook_payment_id,
+                            row.id,
+                        )
+                        return Response(status_code=204)
+
                 now = datetime.now(timezone.utc)
                 payment_row = await _upsert_billing_payment(
                     session,
@@ -1281,9 +1347,9 @@ async def stripe_webhook(
                     period_end=period_end,
                     raw_event=data,
                 )
-                row.subscription_tier = "pro"
-                row.subscription_status = status
-                row.subscription_end = payment_row.period_end or period_end
+                _apply_subscription_upgrade(
+                    row, status, payment_row.period_end or period_end
+                )
                 await session.commit()
                 logger.info(
                     "Billing upgraded user=%s status=%s until=%s",

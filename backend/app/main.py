@@ -74,11 +74,16 @@ async def lifespan(app: FastAPI):
     yield
 
 
+IS_PRODUCTION = os.getenv("ENV", "").strip().lower() == "production"
+
 app = FastAPI(
     title="AI Document Search",
     description="Multi-tenant RAG chatbot with per-user document vaults.",
     version="0.2.0",
     lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
 app.add_middleware(

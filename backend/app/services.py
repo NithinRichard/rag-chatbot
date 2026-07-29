@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import threading
 import uuid
 import re
@@ -148,8 +149,13 @@ def warmup_embeddings() -> None:
 
 
 def delete_index(user_id: str, doc_id: str) -> None:
-    """No-op — kept for compatibility. No FAISS indexes to delete."""
-    pass
+    """Remove persisted on-disk files for (user, doc) — i.e. the source PDF dir."""
+    try:
+        doc_dir = _index_path(user_id, doc_id)
+    except ValueError:
+        return
+    if doc_dir.exists():
+        shutil.rmtree(doc_dir, ignore_errors=True)
 
 
 def _chunk_text_with_overlap(text: str, chunk_size: int, overlap: int) -> list[str]:
@@ -587,6 +593,19 @@ def process_pdf(
             else:
                 logger.warning("Document record not found for doc_id=%s", doc_id)
 
+        # Persist the source PDF at its permanent location so citations can
+        # open it later (GET /documents/{id}/file). Moving also removes the
+        # temp upload, honoring the "delete upload after embedding" rule.
+        try:
+            dest = pdf_path(user_id, doc_id)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+        except OSError as e:
+            # Non-fatal: chat/search still work, only "open PDF" degrades.
+            logger.warning(
+                "Could not persist source PDF for doc=%s: %s", doc_id, e
+            )
+
         logger.info(
             "PDF done: user=%s doc_id=%s chunks=%d pages=%d chars=%d file=%s",
             user_id, doc_id, total_chunks_stored, page_count, total_chars, filename,
@@ -600,6 +619,8 @@ def process_pdf(
         )
 
     finally:
+        # On failure the temp upload is still here — remove it. On success it
+        # was already moved to its permanent location and no longer exists.
         try:
             if src.exists():
                 src.unlink()
