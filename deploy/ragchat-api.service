@@ -1,0 +1,75 @@
+# systemd unit — rag.fadafad.com API (FastAPI + uvicorn)
+#
+# Native deploy, deliberately NOT docker-compose. The repo's compose files
+# stand up their own PostgreSQL and Redis; this box already runs PostgreSQL 16
+# (with pgvector 0.6.0) and Redis 7 serving other tenants, and the root disk
+# sits at 97% — a duplicate pair of daemons plus ~3-4 GB of images is the wrong
+# trade here. Native costs ~1.5 GB and reuses infrastructure that is already
+# backed up and monitored.
+#
+# Install:
+#   cp /opt/dev/rag-chatbot/deploy/ragchat-api.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ragchat-api
+# Health:
+#   curl -s http://127.0.0.1:3261/api/health
+# Logs:
+#   journalctl -u ragchat-api -n 50   ·   tail -f /var/log/ragchat-api.log
+
+[Unit]
+Description=RAG chatbot API — FastAPI/uvicorn (rag.fadafad.com)
+# Hard ordering on the shared daemons: the app raises on a missing
+# DATABASE_URL target at import time, so starting before PostgreSQL is up
+# just burns restart budget.
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
+StartLimitBurst=5
+StartLimitIntervalSec=120
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/dev/rag-chatbot/backend
+# Everything else — DATABASE_URL, REDIS_URL, JWT_SECRET, GROQ_API_KEY — comes
+# from backend/.env (mode 0600, gitignored). It is NOT optional: the app
+# refuses to start without DATABASE_URL and a >=32-char JWT_SECRET, and that
+# refusal is the correct behaviour rather than booting half-configured.
+EnvironmentFile=/opt/dev/rag-chatbot/backend/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/root
+# FastEmbed caches the 384-dim bge-small ONNX model here (~130 MB) on first
+# use. Pinned explicitly so it does not land in a PrivateTmp dir and get
+# re-downloaded on every restart.
+Environment=FASTEMBED_CACHE_PATH=/opt/dev/rag-chatbot/data/.fastembed
+# Binds loopback only — nginx terminates TLS and proxies. Never 0.0.0.0:
+# this box has no host firewall.
+ExecStart=/opt/dev/rag-chatbot/backend/.venv/bin/uvicorn app.main:app \
+    --host 127.0.0.1 --port 3261 \
+    --workers 1 \
+    --proxy-headers --forwarded-allow-ips 127.0.0.1 \
+    --timeout-keep-alive 65
+Restart=always
+RestartSec=5
+# Uvicorn drains in-flight requests on SIGTERM; a streamed /api/chat response
+# can legitimately still be writing, so allow a real drain window.
+TimeoutStopSec=30
+NoNewPrivileges=true
+# NOT PrivateTmp: pdfplumber / pdf2image shell out to poppler with temp files,
+# and the RQ worker in the sibling unit must see the same DATA_DIR uploads.
+LimitNOFILE=8192
+# Single uvicorn worker holding an ONNX embedding session: steady RSS ~500 MB,
+# spikes on a large PDF. Cap at 1.5 G so a runaway cannot contribute to a
+# box-wide OOM — imagine alone takes 5+ GB when busy on this 15 GB machine.
+MemoryMax=1536M
+# journald, not append:/var/log/... — with a plain file target nothing after
+# the lifespan startup ever reached the file (no uvicorn "Application startup
+# complete", no access log, no app logger output), which makes the service
+# effectively unobservable. journald also gets rotation and 0640 root:adm
+# permissions for free, which matters here: DEV_PASSWORD_RESET_LINK_IN_LOGS
+# puts single-use verify/reset tokens in this stream.
+#   journalctl -u ragchat-api -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ragchat-api
+
+[Install]
+WantedBy=multi-user.target

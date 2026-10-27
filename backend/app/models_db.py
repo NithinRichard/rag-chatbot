@@ -15,6 +15,7 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -66,6 +67,36 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
     )
 
 
+class Collection(Base):
+    """A named corpus that is scoped to itself, not to a person.
+
+    Documents in a collection are retrievable by any API key bound to that
+    collection, regardless of which account uploaded them. A key bound to a
+    collection can retrieve *nothing* outside it — that hard boundary is the
+    whole point, and it is enforced in the retrieval SQL, not in the caller.
+    """
+
+    __tablename__ = "collections"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    slug: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # NULL == fall back to the deployment-wide MIN_SIMILARITY.
+    min_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
 class ApiKey(Base):
     __tablename__ = "api_keys"
 
@@ -81,6 +112,15 @@ class ApiKey(Base):
     key_prefix: Mapped[str] = mapped_column(String(12), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
+    # When set, every request authenticated with this key is scoped to this
+    # collection — it can retrieve nothing else, including the owner's own
+    # private documents. NULL == legacy behaviour (owner-scoped).
+    collection_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("collections.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
     last_used_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -104,7 +144,22 @@ class Document(Base):
         index=True,
         nullable=False,
     )
+    # NULL == a private, owner-scoped document (the pre-collections default).
+    collection_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("collections.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
     filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    # The calling system's own key for this record ("ticket:<uuid>",
+    # "sop:SOP-012"). NULL for browser uploads, which have no upstream row.
+    # Retrieval returns it so a caller can hydrate the hit from its own
+    # database and apply its own permissions — the index supplies the ranking,
+    # the system of record decides what the user is allowed to see.
+    external_id: Mapped[str | None] = mapped_column(
+        String(255), index=True, nullable=True
+    )
     chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ready")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

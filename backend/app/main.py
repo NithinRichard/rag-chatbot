@@ -19,6 +19,7 @@ from .models_db import (  # noqa: F401  (ensure mappers registered)
     BillingPayment,
     Brief,
     ChatMessage,
+    Collection,
     Conversation,
     Document,
     SharedAnswer,
@@ -26,6 +27,7 @@ from .models_db import (  # noqa: F401  (ensure mappers registered)
 )
 from .routes import router as api_router
 from .routes_api_keys import router as api_keys_router
+from .routes_collections import router as collections_router
 from .routes_admin import router as admin_router
 from .routes_password_reset import router as password_reset_router
 from .schemas import UserCreate, UserRead, UserUpdate
@@ -116,6 +118,7 @@ app.include_router(
 )
 app.include_router(api_router)
 app.include_router(api_keys_router)
+app.include_router(collections_router)
 app.include_router(admin_router)
 app.include_router(password_reset_router)
 

@@ -40,6 +40,34 @@ EMBED_DIMENSION = int(os.getenv("EMBED_DIMENSION", "384"))
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "100"))
 EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "128"))
+
+# BGE v1.5 is an *asymmetric* retrieval model: its model card specifies an
+# instruction prefix on the QUERY side only, and none on the passage side.
+# Encoding both sides identically — which this code did until 27 Oct 2026 — is
+# the symmetric/STS setting, and it measurably costs retrieval quality.
+#
+# Measured on the 6,705-record HODO work-log corpus, 41 labelled questions
+# (eval/query_prefix_ab.py):
+#
+#     query encoding      recall@1   recall@5    MRR
+#     plain (was)            19.5%      31.7%   0.252
+#     prefixed (now)         26.8%      39.0%   0.309
+#
+# Because only the query side changes, the stored passage vectors stay valid —
+# enabling this needs no re-index. Thresholds DO shift (the whole score range
+# moves down slightly), so a collection's `min_similarity` must be re-checked
+# after turning it on.
+#
+# Note: `fastembed.TextEmbedding.query_embed()` is a no-op for this model in
+# fastembed 0.4.2 (returns a vector identical to `embed()`, cos = 1.0000), so
+# the prefix has to be applied here rather than delegated to the library.
+# Set EMBED_QUERY_PREFIX="" to disable for a symmetric model (e.g. all-MiniLM).
+_DEFAULT_QUERY_PREFIX = (
+    "Represent this sentence for searching relevant passages: "
+    if "bge" in EMBED_MODEL_NAME.lower()
+    else ""
+)
+EMBED_QUERY_PREFIX = os.getenv("EMBED_QUERY_PREFIX", _DEFAULT_QUERY_PREFIX)
 # LLM providers enforce input/token limits (and Groq enforces TPM). Keep the
 # retrieval context compact by default; can be tuned per deployment.
 MAX_CHAT_CONTEXT_CHARS = int(os.getenv("MAX_CHAT_CONTEXT_CHARS", "12000"))
@@ -47,6 +75,28 @@ MAX_CHAT_CONTEXT_CHUNK_CHARS = int(os.getenv("MAX_CHAT_CONTEXT_CHUNK_CHARS", "15
 TOP_K = int(os.getenv("TOP_K", "4"))
 K_PER_DOC = int(os.getenv("K_PER_DOC", "2"))
 GLOBAL_TOP_K = int(os.getenv("GLOBAL_TOP_K", "6"))
+
+# ---------- Answer-or-abstain ------------------------------------------------
+# Retrieval always returns its top-k rows, however bad they are. Without a
+# floor on relevance the model is handed the four least-bad chunks for *any*
+# question and asked to answer from them — which is how a RAG endpoint ends up
+# confidently answering from unrelated context. A metered endpoint that other
+# software calls must either answer with citations or abstain with a number
+# behind the decision.
+#
+# MIN_SIMILARITY is a cosine score against the embedding model, not a
+# probability: bge-small has a high baseline, so unrelated text still scores
+# ~0.40-0.50 and on-topic text ~0.70+. Measure before changing it —
+# `scripts/eval_retrieval.py` prints the score distribution and abstain rate
+# for a question set.
+MIN_SIMILARITY = float(os.getenv("MIN_SIMILARITY", "0.55"))
+# How many chunks must clear the floor for the answer to proceed. 1 is right
+# for a precise corpus; raise it if single spurious hits are getting through.
+MIN_PASSING_CHUNKS = int(os.getenv("MIN_PASSING_CHUNKS", "1"))
+ABSTAIN_MESSAGE = os.getenv(
+    "ABSTAIN_MESSAGE",
+    "I could not find an answer to that in the indexed documents.",
+)
 
 SYSTEM_PROMPT = (
     "You are a helpful assistant. Answer the user's question based ONLY on the "
@@ -83,7 +133,8 @@ class LocalFastEmbed(Embeddings):
         return out
 
     def embed_query(self, text: str) -> list[float]:
-        return next(iter(self._model.embed([text]))).tolist()
+        # Query side only — passages are embedded bare. See EMBED_QUERY_PREFIX.
+        return next(iter(self._model.embed([EMBED_QUERY_PREFIX + text]))).tolist()
 
 
 class DocumentNotFoundError(Exception):
@@ -223,21 +274,75 @@ def _store_chunks(
         VALUES (:id, :document_id, :user_id, :text, :page_num, :chunk_index, :embedding, NOW())
     """)
     session.execute(stmt, chunk_data)
+    sync_chunk_collection(session, document_id, commit=False)
     session.commit()
+
+
+def sync_chunk_collection(
+    session: Session,
+    document_id: str,
+    commit: bool = True,
+) -> int:
+    """Copy `documents.collection_id` down onto that document's chunks.
+
+    `chunks.collection_id` is denormalised so the retrieval scope stays one
+    indexed predicate with no join (same reason `chunks.user_id` already is).
+    Denormalised data has to be re-synced whenever the source changes, so this
+    is called from two places: after indexing, and whenever a document is
+    moved into or out of a collection. Returns the number of chunks updated.
+    """
+    result = session.execute(
+        text("""
+            UPDATE chunks
+               SET collection_id = (
+                   SELECT d.collection_id FROM documents d WHERE d.id = :doc_id
+               )
+             WHERE document_id = :doc_id
+        """),
+        {"doc_id": document_id},
+    )
+    if commit:
+        session.commit()
+    return result.rowcount or 0
+
+
+def _scope_filter(
+    user_id: PG_UUID | None,
+    collection_id: str | None,
+) -> tuple[str, dict]:
+    """Build the retrieval scope predicate.
+
+    Exactly one scope applies, and it is a hard boundary:
+
+      * `collection_id` set -> rows in that collection only. The owner's own
+        private documents are NOT reachable. This is what an API key bound to
+        a collection gets, and it is why the boundary is enforceable rather
+        than aspirational.
+      * otherwise           -> rows owned by `user_id` only (legacy behaviour).
+
+    Raises if neither is supplied, so an unscoped query can never be built by
+    accident — a bug here would read the whole corpus.
+    """
+    if collection_id:
+        return "c.collection_id = :collection_id", {"collection_id": collection_id}
+    if user_id is None:
+        raise ValueError("retrieval requires either a user_id or a collection_id")
+    return "c.user_id = :user_id", {"user_id": user_id}
 
 
 def _retrieve_similar_chunks(
     session: Session,
-    user_id: PG_UUID,
+    user_id: PG_UUID | None,
     query_embedding: list[float],
     document_id: str | None = None,
     limit: int = TOP_K,
+    collection_id: str | None = None,
 ) -> list[tuple[str, int, str, float, str]]:
     """Retrieve similar chunks using cosine vector similarity search."""
     embedding_str = "[" + ",".join(f"{x:.6f}" for x in query_embedding) + "]"
 
-    query_filter = "c.user_id = :user_id"
-    params = {"user_id": user_id, "limit": limit}
+    query_filter, scope_params = _scope_filter(user_id, collection_id)
+    params = {**scope_params, "limit": limit}
     if document_id:
         query_filter += " AND c.document_id = :document_id"
         params["document_id"] = document_id
@@ -263,22 +368,66 @@ def _retrieve_similar_chunks(
     ]
 
 
+_TSQ_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+
+# HNSW is approximate. At pgvector's default `ef_search = 40` the index misses
+# true neighbours, and the loss looks exactly like a weak embedding model —
+# measured on the 6,705-record work-log corpus, 53 queries, top-5:
+#
+#     ef_search = 40  (default)  ->  97.0% of exact top-5
+#     ef_search = 200            -> 100.0% of exact top-5
+#
+# At this corpus size an exact scan costs 211 ms against the index's 178 ms, so
+# 200 is nearly free here and matters more as the corpus grows. Set
+# HNSW_EF_SEARCH=0 to leave the server default alone.
+HNSW_EF_SEARCH = int(os.getenv("HNSW_EF_SEARCH", "200"))
+
+
+def _or_tsquery(query: str, max_terms: int = 24) -> str | None:
+    """Build an OR-of-terms tsquery from free text.
+
+    Why not `plainto_tsquery`, which this used until 27 Oct 2026: it ANDs every
+    term, so a chunk had to contain *all* of them. On a question phrased in the
+    asker's own words that essentially never happens — measured on the HODO
+    work-log corpus, **41 of 41** labelled questions matched zero chunks, which
+    means the keyword leg of this "hybrid" retriever contributed nothing at all
+    and retrieval was silently vector-only. With OR the same questions match a
+    median of 836 candidate chunks.
+
+    OR is safe here for two reasons: `ts_rank_cd` ranks by how many of the
+    terms a chunk covers and how close together they are, so broad recall does
+    not become broad *ranking*; and RRF caps any single leg's contribution at
+    1/(60+rank), so lexical noise cannot dominate the vector leg.
+
+    Terms are reduced to `[a-z0-9_]` so the string is never injectable, even
+    though it is also passed as a bound parameter. English stop words inside
+    the chain are dropped by the text-search configuration, so they cost
+    nothing; a query that is *entirely* stop words reduces to an empty tsquery,
+    which simply matches no rows (Postgres raises a NOTICE, not an error).
+    """
+    words = _TSQ_WORD_RE.findall((query or "").lower())
+    uniq = list(dict.fromkeys(words))[:max_terms]
+    return " | ".join(uniq) if uniq else None
+
+
 def _retrieve_hybrid_chunks(
     session: Session,
-    user_id: PG_UUID,
+    user_id: PG_UUID | None,
     query_embedding: list[float],
     query: str,
     document_id: str | None = None,
     doc_ids: list[str] | None = None,
     limit: int = TOP_K,
+    collection_id: str | None = None,
 ) -> list[tuple[str, int, str, float, str]]:
     """Retrieve chunks combining pgvector cosine similarity and PostgreSQL FTS using RRF."""
     # Format embedding for pgvector
     embedding_str = "[" + ",".join(f"{x:.6f}" for x in query_embedding) + "]"
 
     # Setup matching filters
-    filter_clauses = ["c.user_id = :user_id"]
-    params = {"user_id": user_id}
+    scope_sql, scope_params = _scope_filter(user_id, collection_id)
+    filter_clauses = [scope_sql]
+    params = dict(scope_params)
 
     if document_id:
         filter_clauses.append("c.document_id = :document_id")
@@ -307,6 +456,19 @@ def _retrieve_hybrid_chunks(
     """)
     params_vector = {**params, "vector_limit": vector_limit}
 
+    if HNSW_EF_SEARCH > 0:
+        # Its own try/except on purpose: if this GUC is unknown (older
+        # pgvector) the SET must not take the vector query down with it.
+        # Sharing one try block would turn a tuning failure into retrieval
+        # returning nothing at all, silently.
+        # Transaction-scoped, so it cannot leak into another request's
+        # connection when this one goes back to the pool.
+        try:
+            session.execute(text(f"SET LOCAL hnsw.ef_search = {HNSW_EF_SEARCH}"))
+        except Exception as exc:
+            logger.warning("could not set hnsw.ef_search: %s", exc)
+            session.rollback()
+
     vector_results = []
     try:
         vector_results = session.execute(vector_stmt, params_vector).fetchall()
@@ -315,7 +477,8 @@ def _retrieve_hybrid_chunks(
 
     # 2. FTS Keyword Query
     fts_results = []
-    if query.strip():
+    tsq = _or_tsquery(query)
+    if tsq:
         fts_limit = max(limit * 3, 50)
         fts_stmt = text(f"""
             SELECT
@@ -323,15 +486,16 @@ def _retrieve_hybrid_chunks(
                 c.text,
                 c.page_num,
                 d.filename as source,
-                ts_rank_cd(to_tsvector('english', c.text), plainto_tsquery('english', :query)) as rank_score,
+                ts_rank_cd(to_tsvector('english', c.text), to_tsquery('english', :tsq)) as rank_score,
+                1 - (c.embedding <=> '{embedding_str}'::vector({EMBED_DIMENSION})) as similarity,
                 c.document_id
             FROM chunks c
             JOIN documents d ON c.document_id = d.id
-            WHERE {filter_sql} AND to_tsvector('english', c.text) @@ plainto_tsquery('english', :query)
+            WHERE {filter_sql} AND to_tsvector('english', c.text) @@ to_tsquery('english', :tsq)
             ORDER BY rank_score DESC
             LIMIT :fts_limit
         """)
-        params_fts = {**params, "query": query, "fts_limit": fts_limit}
+        params_fts = {**params, "tsq": tsq, "fts_limit": fts_limit}
         try:
             fts_results = session.execute(fts_stmt, params_fts).fetchall()
         except Exception as exc:
@@ -361,7 +525,12 @@ def _retrieve_hybrid_chunks(
                 "text": row.text,
                 "page_num": row.page_num,
                 "source": row.source,
-                "similarity": 0.0,
+                # Keyword-only hits carry their real cosine score (the FTS
+                # query computes it over its own small result set). Reporting
+                # 0.0 here, as this did before, made every keyword-only hit
+                # look maximally irrelevant — which the abstain gate would
+                # then discard even when the chunk was a direct textual match.
+                "similarity": float(row.similarity),
                 "document_id": row.document_id,
             }
 
@@ -628,6 +797,174 @@ def process_pdf(
             logger.warning("Failed to delete temp PDF %s: %s", src, e)
 
 
+def index_text_record(
+    user_id: str,
+    text_body: str,
+    title: str,
+    collection_id: str | None = None,
+    doc_id: str | None = None,
+    external_id: str | None = None,
+) -> ProcessedPDF:
+    """Index a plain-text record — no PDF, no file on disk.
+
+    The PDF-only upload path (`routes.py` rejects anything else) is what keeps
+    the corpus that HODO actually has out of this system: ticket text, markdown
+    SOPs, knowledge-base articles are all text, not documents. This is the
+    primitive that lets a sync job put them in.
+
+    `title` lands in `documents.filename` and is also what `page_num` 1 cites,
+    so a retrieved chunk still names where it came from. Idempotency is the
+    caller's business: pass a stable `doc_id` and the existing chunks are
+    replaced rather than duplicated, which is what a re-run of a sync needs.
+    """
+    body = _clean_extracted_text(text_body or "")
+    if not body.strip():
+        raise ValueError("Cannot index an empty record")
+
+    doc_id = doc_id or uuid.uuid4().hex
+    user_uuid = uuid.UUID(user_id)
+    pieces = _chunk_text_with_overlap(body, CHUNK_SIZE, CHUNK_OVERLAP)
+    if not pieces:
+        raise ValueError("Cannot index an empty record")
+
+    with SyncSessionLocal() as session:
+        # Re-indexing the same record must not leave the old chunks behind —
+        # they would compete with the new ones in retrieval and both would be
+        # returned as separate "sources" for the same underlying record.
+        _delete_document_chunks(session, doc_id)
+        session.execute(
+            text("""
+                INSERT INTO documents
+                    (id, user_id, collection_id, filename, external_id, chunks,
+                     status, page_count, char_count, indexed_chunks,
+                     total_chunks, intelligence_status, created_at)
+                VALUES
+                    (:id, :user_id, :collection_id, :filename, :external_id,
+                     :n, 'ready', 1, :chars, :n, :n, 'skipped', NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    filename = EXCLUDED.filename,
+                    collection_id = EXCLUDED.collection_id,
+                    external_id = EXCLUDED.external_id,
+                    chunks = EXCLUDED.chunks,
+                    status = 'ready',
+                    char_count = EXCLUDED.char_count,
+                    indexed_chunks = EXCLUDED.indexed_chunks,
+                    total_chunks = EXCLUDED.total_chunks
+            """),
+            {
+                "id": doc_id,
+                "user_id": user_uuid,
+                "collection_id": collection_id,
+                "filename": title[:512],
+                "external_id": (external_id or None) and external_id[:255],
+                "n": len(pieces),
+                "chars": len(body),
+            },
+        )
+        session.commit()
+
+        embeddings = _embeddings().embed_documents(pieces)
+        _store_chunks(
+            session,
+            doc_id,
+            user_uuid,
+            [(p, 1, i) for i, p in enumerate(pieces)],
+            embeddings,
+        )
+
+    return ProcessedPDF(
+        doc_id=doc_id,
+        chunks=len(pieces),
+        page_count=1,
+        char_count=len(body),
+    )
+
+
+def search_chunks(
+    query: str,
+    user_id: str | None = None,
+    collection_id: str | None = None,
+    limit: int = TOP_K,
+    min_similarity: float | None = None,
+) -> dict:
+    """Rank records against a query and return the scores. No LLM involved.
+
+    This is retrieval without generation, and the distinction is the whole
+    point: it makes no third-party call, so no indexed text leaves this box,
+    and it costs one embedding plus one index lookup. A caller that needs
+    "which existing records look like this one" — duplicate detection, prior
+    art, routing — wants exactly this and never needed a generated answer.
+
+    Results are collapsed to one row per source record, keeping its best
+    chunk, because the question "which records match" is answered in records.
+    """
+    q = (query or "").strip()
+    if not q:
+        raise ValueError("search requires a query")
+
+    with SyncSessionLocal() as session:
+        user_uuid = uuid.UUID(user_id) if user_id and not collection_id else None
+        query_embedding = _embeddings().embed_query(q)
+        rows = _retrieve_hybrid_chunks(
+            session=session,
+            user_id=user_uuid,
+            query_embedding=query_embedding,
+            query=q,
+            document_id=None,
+            # Over-fetch: several chunks can belong to one record, and the
+            # caller asked for `limit` records, not `limit` fragments.
+            limit=max(limit * 4, limit),
+            collection_id=collection_id,
+        )
+
+    threshold = MIN_SIMILARITY if min_similarity is None else float(min_similarity)
+    best_by_doc: dict[str, dict] = {}
+    for chunk_text_, page_num, source, sim, chunk_doc_id in rows:
+        score = float(sim or 0.0)
+        prev = best_by_doc.get(chunk_doc_id)
+        if prev is None or score > prev["similarity"]:
+            snippet = " ".join((chunk_text_ or "").split())
+            best_by_doc[chunk_doc_id] = {
+                "doc_id": chunk_doc_id,
+                "source": source,
+                "page": page_num,
+                "similarity": round(score, 4),
+                "snippet": snippet[:300] + ("…" if len(snippet) > 300 else ""),
+            }
+
+    ordered = sorted(
+        best_by_doc.values(), key=lambda r: r["similarity"], reverse=True
+    )
+    best = ordered[0]["similarity"] if ordered else None
+    passing = [r for r in ordered if r["similarity"] >= threshold][:limit]
+
+    # Attach the caller's own key for each hit, so the result can be resolved
+    # against the system of record rather than against our opaque ids.
+    if passing:
+        with SyncSessionLocal() as session:
+            ext_rows = session.execute(
+                text(
+                    "SELECT id, external_id FROM documents WHERE id = ANY(:ids)"
+                ),
+                {"ids": [r["doc_id"] for r in passing]},
+            ).all()
+        ext_by_id = {r[0]: r[1] for r in ext_rows}
+        for r in passing:
+            r["external_id"] = ext_by_id.get(r["doc_id"])
+
+    return {
+        "matches": passing,
+        "scanned": len(rows),
+        "candidates": len(ordered),
+        "best_similarity": best,
+        "threshold": round(threshold, 4),
+        # True when something was retrieved but nothing cleared the floor —
+        # the caller can say "no prior match" with a number behind it instead
+        # of showing its user four irrelevant rows.
+        "below_threshold": bool(ordered) and not passing,
+    }
+
+
 def _format_context(docs: list[LCDocument]) -> str:
     parts: list[str] = []
     for d in docs:
@@ -656,14 +993,27 @@ def _sources_payload(docs: list[LCDocument]) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        out.append({"page": page, "source": src, "doc_id": doc_id})
+        sim = d.metadata.get("similarity")
+        out.append({
+            "page": page,
+            "source": src,
+            "doc_id": doc_id,
+            # Exposed so a calling application can see how well-grounded each
+            # citation is, not just that a citation exists.
+            "similarity": round(float(sim), 4) if sim is not None else None,
+        })
     return out
 
 
-def _retrieve_single(user_id: str, doc_id: str, question: str) -> list[LCDocument]:
+def _retrieve_single(
+    user_id: str | None,
+    doc_id: str,
+    question: str,
+    collection_id: str | None = None,
+) -> list[LCDocument]:
     """Retrieve relevant chunks for a single document using hybrid search."""
     with SyncSessionLocal() as session:
-        user_uuid = uuid.UUID(user_id)
+        user_uuid = uuid.UUID(user_id) if user_id and not collection_id else None
         query_embedding = _embeddings().embed_query(question)
         results = _retrieve_hybrid_chunks(
             session=session,
@@ -672,6 +1022,7 @@ def _retrieve_single(user_id: str, doc_id: str, question: str) -> list[LCDocumen
             query=question,
             document_id=doc_id,
             limit=TOP_K,
+            collection_id=collection_id,
         )
         return [
             LCDocument(
@@ -682,18 +1033,29 @@ def _retrieve_single(user_id: str, doc_id: str, question: str) -> list[LCDocumen
         ]
 
 
-def _retrieve_global(user_id: str, doc_ids: list[str], question: str) -> list[LCDocument]:
-    """Search across all documents the user owns using hybrid search."""
+def _retrieve_global(
+    user_id: str | None,
+    doc_ids: list[str] | None,
+    question: str,
+    collection_id: str | None = None,
+) -> list[LCDocument]:
+    """Search a whole scope: either every document the user owns, or a collection.
+
+    When `collection_id` is given, `doc_ids` is deliberately ignored — the
+    collection itself is the boundary, so there is no caller-supplied document
+    list to trust.
+    """
     with SyncSessionLocal() as session:
-        user_uuid = uuid.UUID(user_id)
+        user_uuid = uuid.UUID(user_id) if user_id and not collection_id else None
         query_embedding = _embeddings().embed_query(question)
         results = _retrieve_hybrid_chunks(
             session=session,
             user_id=user_uuid,
             query_embedding=query_embedding,
             query=question,
-            doc_ids=doc_ids,
+            doc_ids=None if collection_id else doc_ids,
             limit=GLOBAL_TOP_K,
+            collection_id=collection_id,
         )
         return [
             LCDocument(
@@ -765,35 +1127,97 @@ def _safe_llm_error_message(exc: Exception) -> str:
     return f"LLM error: {msg}" if msg and msg != name else f"LLM error: {name}"
 
 
+def apply_similarity_gate(
+    retrieved: list[LCDocument],
+    min_similarity: float | None = None,
+) -> tuple[list[LCDocument], float | None, float]:
+    """Drop chunks that score below the relevance floor.
+
+    Returns `(kept, best_similarity, threshold)`. `best_similarity` is the top
+    score *before* filtering, so a caller can report how close the question
+    came to clearing the bar — an abstain with no number attached is not
+    actionable.
+    """
+    threshold = MIN_SIMILARITY if min_similarity is None else float(min_similarity)
+    scores = [
+        float(d.metadata.get("similarity") or 0.0) for d in retrieved
+    ]
+    best = max(scores) if scores else None
+    if threshold <= 0:
+        return list(retrieved), best, threshold
+    kept = [
+        d for d, s in zip(retrieved, scores) if s >= threshold
+    ]
+    return kept, best, threshold
+
+
 async def stream_chat_events(
-    user_id: str,
+    user_id: str | None,
     question: str,
     doc_id: str | None = None,
     doc_ids_for_global: list[str] | None = None,
+    collection_id: str | None = None,
+    min_similarity: float | None = None,
 ) -> AsyncIterator[dict]:
     """Yield structured RAG events.
 
     Event shapes:
       {"sources": [...]}     — emitted once before tokens
       {"token": "..."}       — 0..N content chunks from the LLM
+      {"abstained": true, …} — retrieval cleared nothing; machine-readable,
+                               always followed by a terminal {"error": …}
       {"error": "..."}       — terminal error; no more events after
     """
     try:
         if doc_id:
-            retrieved = _retrieve_single(user_id, doc_id, question)
+            retrieved = _retrieve_single(
+                user_id, doc_id, question, collection_id=collection_id
+            )
         else:
-            if not doc_ids_for_global:
+            if not collection_id and not doc_ids_for_global:
                 yield {"error": "No documents available. Upload a PDF first."}
                 return
-            retrieved = _retrieve_global(user_id, doc_ids_for_global, question)
+            retrieved = _retrieve_global(
+                user_id, doc_ids_for_global, question, collection_id=collection_id
+            )
     except DocumentNotFoundError:
         yield {"error": "Document not found."}
         return
 
-    if not retrieved:
-        yield {"error": "No relevant content found in your documents."}
+    # Answer-or-abstain. Retrieval returning rows is not evidence that any of
+    # them are relevant: top-k always fills up. Everything below the floor is
+    # discarded, and if too little survives we refuse rather than answer from
+    # weak context.
+    passing, best_similarity, threshold = apply_similarity_gate(
+        retrieved, min_similarity
+    )
+    if len(passing) < MIN_PASSING_CHUNKS:
+        logger.info(
+            "abstained: retrieved=%d passing=%d best=%.4f threshold=%.2f scope=%s",
+            len(retrieved),
+            len(passing),
+            best_similarity if best_similarity is not None else -1.0,
+            threshold,
+            f"collection:{collection_id}" if collection_id else f"user:{user_id}",
+        )
+        yield {
+            "abstained": True,
+            "reason": "no_documents" if not retrieved else "below_threshold",
+            "best_similarity": (
+                round(best_similarity, 4) if best_similarity is not None else None
+            ),
+            "threshold": round(threshold, 4),
+            "retrieved": len(retrieved),
+            "passing": len(passing),
+            "required": MIN_PASSING_CHUNKS,
+        }
+        # Terminal `error` frame too: it is what existing clients and the
+        # message store already understand, so the refusal is displayed and
+        # persisted instead of looking like an empty reply.
+        yield {"error": ABSTAIN_MESSAGE}
         return
 
+    retrieved = passing
     context = _format_context(retrieved)
     if MAX_CHAT_CONTEXT_CHARS > 0 and len(context) > MAX_CHAT_CONTEXT_CHARS:
         context = context[:MAX_CHAT_CONTEXT_CHARS]

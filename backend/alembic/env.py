@@ -21,7 +21,13 @@ from app import models_db  # noqa: F401  (register mappers)
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # disable_existing_loggers defaults to True, which silently switches off
+    # every logger created before this point. Migrations also run in-process
+    # from the FastAPI lifespan (app.migrations.run_migrations), so the default
+    # kills uvicorn's error/access loggers and the app's own logger for the
+    # entire life of the server: the service starts fine and then never logs
+    # another line. Keep existing loggers alive.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
 def _get_url() -> str:

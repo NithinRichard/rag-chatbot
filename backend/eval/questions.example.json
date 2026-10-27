@@ -1,0 +1,18 @@
+[
+  {"q": "What is the refund window for a subscription?",                 "answerable": true},
+  {"q": "How long does a password reset link stay valid?",               "answerable": true},
+  {"q": "What is the first response target for a priority 1 incident?",  "answerable": true},
+  {"q": "How quickly are priority 2 incidents answered?",                "answerable": true},
+  {"q": "How do I export my whole workspace?",                           "answerable": true},
+  {"q": "How long are workspace exports kept before deletion?",          "answerable": true},
+  {"q": "What happens if a refund is requested after the window closes?","answerable": true},
+
+  {"q": "What is the quarterly bonus multiplier for engineering?",       "answerable": false},
+  {"q": "What is the office relocation budget ceiling?",                 "answerable": false},
+  {"q": "What is the sales commission accelerator above quota?",         "answerable": false},
+  {"q": "How many engineers are approved for next quarter?",             "answerable": false},
+  {"q": "How do I bake sourdough bread at home?",                        "answerable": false},
+  {"q": "Who won the 2018 football world cup?",                          "answerable": false},
+  {"q": "What is the price of the enterprise plan?",                     "answerable": false},
+  {"q": "Which database does the platform run on?",                      "answerable": false}
+]

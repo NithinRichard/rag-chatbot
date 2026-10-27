@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -19,23 +21,26 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from .auth import (
     ADMIN_EMAILS,
+    api_key_collection_id,
     current_active_user,
     current_active_verified_user,
     get_current_user_or_api_key,
     get_current_verified_user_or_api_key,
 )
+from . import query_log
 from .db import AsyncSessionLocal, get_async_session
 from .indexing_queue import enqueue_document_indexing, enqueue_intelligence_retry
 from .models_db import (
     BillingPayment,
     Brief,
     ChatMessage,
+    Collection,
     Conversation,
     Document,
     SharedAnswer,
@@ -52,9 +57,17 @@ from .quotas import (
     increment_request_count,
     increment_storage,
 )
-from .rate_limit import limit_brief, limit_chat, limit_share, limit_upload
+from .rate_limit import (
+    limit_brief,
+    limit_chat,
+    limit_demo,
+    limit_share,
+    limit_upload,
+)
 from .schemas import (
     AccountDeleteRequest,
+    AnswerRequest,
+    AnswerResponse,
     BillingConfirmRequest,
     BillingPaymentOut,
     BillingStatus,
@@ -69,11 +82,17 @@ from .schemas import (
     ConversationDetail,
     ConversationOut,
     ConversationUpdate,
+    DemoInfoResponse,
+    DemoSearchRequest,
+    DemoSearchResponse,
     DocumentIntelligenceOut,
     DocumentIntelligencePayload,
     DocumentOut,
     DocumentUpdate,
     MessageOut,
+    SearchMatch,
+    SearchRequest,
+    SearchResponse,
     ShareCreate,
     ShareOut,
     SharedAnswerPublic,
@@ -100,10 +119,14 @@ from .stripe_service import (
 from .services import (
     SSE_TERMINATOR,
     DATA_DIR,
+    EMBED_DIMENSION,
+    EMBED_MODEL_NAME,
+    MIN_SIMILARITY,
     delete_index,
     generate_conversation_title,
     generate_executive_brief,
     pdf_path,
+    search_chunks,
     sse_encode,
     stream_chat_events,
 )
@@ -112,14 +135,30 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["rag"])
 
+
+def _doc_scope(user: User, collection_id: str | None) -> list:
+    """The WHERE terms deciding which documents a caller may see.
+
+    A collection-bound API key sees that collection and nothing else — not
+    even its owner's private documents. Retrieval enforces this in SQL; the
+    document API has to agree or the boundary leaks sideways, handing over
+    filenames, statuses and whole PDFs that the same key cannot retrieve
+    from. Spread into `.where(...)` so both single- and multi-term call
+    sites read the same.
+    """
+    if collection_id:
+        return [Document.collection_id == collection_id]
+    return [Document.user_id == user.id]
+
 @router.get("/documents", response_model=list[DocumentOut])
 async def list_documents(
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[DocumentOut]:
     stmt = (
         select(Document)
-        .where(Document.user_id == user.id)
+        .where(*_doc_scope(user, scope_collection_id))
         .order_by(Document.created_at.desc())
     )
     result = await session.execute(stmt)
@@ -129,12 +168,31 @@ async def list_documents(
 @router.post("/upload", response_model=UploadResponse)
 async def upload(
     file: UploadFile = File(...),
+    collection: str | None = Form(default=None),
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> UploadResponse:
     limit_upload(user.id.hex)
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only .pdf files are accepted.")
+
+    # A collection-bound key always ingests into its own collection and cannot
+    # name another. An unbound caller may target a collection it owns.
+    collection_id = scope_collection_id
+    if collection_id is None and (collection or "").strip():
+        wanted = collection.strip()
+        row = (
+            await session.execute(
+                select(Collection).where(
+                    Collection.owner_user_id == user.id,
+                    (Collection.id == wanted) | (Collection.slug == wanted),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Collection not found")
+        collection_id = row.id
 
     doc_id = uuid.uuid4().hex
     upload_dir = DATA_DIR / "_uploads"
@@ -180,6 +238,7 @@ async def upload(
         document = Document(
             id=doc_id,
             user_id=user.id,
+            collection_id=collection_id,
             filename=file.filename,
             chunks=0,
             status="queued",
@@ -231,10 +290,11 @@ async def upload(
 async def get_document_file(
     doc_id: str,
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> FileResponse:
     stmt = select(Document).where(
-        Document.id == doc_id, Document.user_id == user.id
+        Document.id == doc_id, *_doc_scope(user, scope_collection_id)
     )
     result = await session.execute(stmt)
     document = result.scalar_one_or_none()
@@ -268,10 +328,11 @@ async def get_document_file(
 async def get_document_status(
     doc_id: str,
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> DocumentOut:
     stmt = select(Document).where(
-        Document.id == doc_id, Document.user_id == user.id
+        Document.id == doc_id, *_doc_scope(user, scope_collection_id)
     )
     document = (await session.execute(stmt)).scalar_one_or_none()
     if document is None:
@@ -284,6 +345,7 @@ async def stream_document_status(
     doc_id: str,
     request: Request,
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
 ) -> StreamingResponse:
     """SSE endpoint that pushes document status changes until both indexing
     and the auto-intelligence pass reach a terminal state."""
@@ -305,7 +367,7 @@ async def stream_document_status(
 
             async with AsyncSessionLocal() as s2:
                 stmt = select(Document).where(
-                    Document.id == doc_id, Document.user_id == user.id
+                    Document.id == doc_id, *_doc_scope(user, scope_collection_id)
                 )
                 row = (await s2.execute(stmt)).scalar_one_or_none()
 
@@ -472,6 +534,7 @@ async def update_document(
     doc_id: str,
     payload: DocumentUpdate,
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> DocumentOut:
     filename = payload.filename.strip()
@@ -479,7 +542,7 @@ async def update_document(
         raise HTTPException(status_code=400, detail="Filename cannot be empty.")
 
     stmt = select(Document).where(
-        Document.id == doc_id, Document.user_id == user.id
+        Document.id == doc_id, *_doc_scope(user, scope_collection_id)
     )
     result = await session.execute(stmt)
     document = result.scalar_one_or_none()
@@ -535,6 +598,7 @@ async def delete_document(
 @router.get("/stats", response_model=StatsOut)
 async def stats(
     user: User = Depends(get_current_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> StatsOut:
     if user.quota_reset_at is not None:
@@ -550,14 +614,14 @@ async def stats(
             select(
                 func.count(Document.id),
                 func.coalesce(func.sum(Document.chunks), 0),
-            ).where(Document.user_id == user.id)
+            ).where(*_doc_scope(user, scope_collection_id))
         )
     ).one()
     doc_count, chunk_total = int(totals[0]), int(totals[1])
 
     doc_ids = (
         await session.execute(
-            select(Document.id).where(Document.user_id == user.id)
+            select(Document.id).where(*_doc_scope(user, scope_collection_id))
         )
     ).scalars().all()
 
@@ -653,6 +717,7 @@ async def list_conversations(
 async def create_conversation(
     payload: ConversationCreate,
     user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> ConversationOut:
     if payload.doc_id:
@@ -660,7 +725,7 @@ async def create_conversation(
             await session.execute(
                 select(Document).where(
                     Document.id == payload.doc_id,
-                    Document.user_id == user.id,
+                    *_doc_scope(user, scope_collection_id),
                 )
             )
         ).scalar_one_or_none()
@@ -1445,10 +1510,25 @@ async def delete_account(
 # ---------- Chat ----------
 
 
+async def _collection_min_similarity(
+    session: AsyncSession, collection_id: str | None
+) -> float | None:
+    """The collection's abstain threshold, or None for the deployment default."""
+    if not collection_id:
+        return None
+    row = (
+        await session.execute(
+            select(Collection.min_similarity).where(Collection.id == collection_id)
+        )
+    ).scalar_one_or_none()
+    return row
+
+
 @router.post("/chat")
 async def chat(
     payload: ChatRequest,
-    user: User = Depends(current_active_verified_user),
+    user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
 ) -> StreamingResponse:
     limit_chat(user.id.hex)
@@ -1457,16 +1537,21 @@ async def chat(
     await session.commit()
     conv = await _owned_conversation(payload.conversation_id, user, session)
 
+    min_similarity = await _collection_min_similarity(session, scope_collection_id)
+
     # Resolve scope from conversation
     single_doc_id: str | None = None
     doc_ids_for_global: list[str] | None = None
     if conv.doc_id:
+        # When the caller is bound to a collection, membership of that
+        # collection — not ownership — is what authorises the document.
+        doc_filter = [Document.id == conv.doc_id]
+        if scope_collection_id:
+            doc_filter.append(Document.collection_id == scope_collection_id)
+        else:
+            doc_filter.append(Document.user_id == user.id)
         owned = (
-            await session.execute(
-                select(Document).where(
-                    Document.id == conv.doc_id, Document.user_id == user.id
-                )
-            )
+            await session.execute(select(Document).where(*doc_filter))
         ).scalar_one_or_none()
         if owned is None:
             raise HTTPException(
@@ -1479,6 +1564,10 @@ async def chat(
                 detail=f"Document is {owned.status}. Wait until indexing is ready.",
             )
         single_doc_id = owned.id
+    elif scope_collection_id:
+        # The collection itself is the boundary; retrieval filters on it
+        # directly, so no document id list is passed down.
+        doc_ids_for_global = None
     else:
         stmt = select(Document.id).where(
             Document.user_id == user.id,
@@ -1583,6 +1672,8 @@ async def chat(
                 question=question,
                 doc_id=single_doc_id,
                 doc_ids_for_global=doc_ids_for_global,
+                collection_id=scope_collection_id,
+                min_similarity=min_similarity,
             ):
                 if "error" in ev and ev["error"]:
                     stream_error = str(ev["error"])
@@ -1659,3 +1750,450 @@ def _derive_title(question: str) -> str:
     if len(q) <= 80:
         return q or "New chat"
     return q[:77].rstrip() + "…"
+
+
+# ---------- Search endpoint (retrieval only) ---------------------------------
+
+
+async def _resolve_scope_collection(
+    session: AsyncSession,
+    user: User,
+    scope_collection_id: str | None,
+    requested: str | None,
+) -> str | None:
+    """Decide which collection a request may read.
+
+    A collection-bound API key cannot widen its own scope, so `requested` is
+    ignored outright when the key is bound — that is the whole value of the
+    binding. An unbound caller may name a collection it owns, by id or slug.
+    """
+    if scope_collection_id is not None:
+        return scope_collection_id
+    if not requested:
+        return None
+    row = (
+        await session.execute(
+            select(Collection).where(
+                Collection.owner_user_id == user.id,
+                (Collection.id == requested) | (Collection.slug == requested),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return row.id
+
+
+@router.post("/search", response_model=SearchResponse)
+async def search(
+    payload: SearchRequest,
+    request: Request,
+    user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
+    session: AsyncSession = Depends(get_async_session),
+) -> SearchResponse:
+    """Rank indexed records against a piece of text. No answer is generated.
+
+    This is the cheap half of RAG on its own, and it is a different product
+    from `/api/answer`:
+
+      * **nothing leaves this box** — one local embedding and one index
+        lookup, no third-party LLM call, so it carries none of the data-egress
+        questions that generation does;
+      * it returns a *ranking with scores*, which is what a caller doing
+        duplicate detection, prior-art lookup or routing actually needs;
+      * `below_threshold` lets that caller say "no prior match" on a number
+        rather than render four weak rows.
+    """
+    query = (payload.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query is required.")
+
+    limit_chat(user.id.hex)
+    await check_request_quota(user, session)
+    increment_request_count(user)
+    await session.commit()
+
+    collection_id = await _resolve_scope_collection(
+        session, user, scope_collection_id, payload.collection
+    )
+
+    if collection_id is None:
+        has_docs = (
+            await session.execute(
+                select(func.count(Document.id)).where(
+                    Document.user_id == user.id, Document.status == "ready"
+                )
+            )
+        ).scalar_one()
+        if not has_docs:
+            raise HTTPException(
+                status_code=400, detail="Nothing indexed in this scope yet."
+            )
+
+    min_similarity = (
+        payload.min_similarity
+        if payload.min_similarity is not None
+        else await _collection_min_similarity(session, collection_id)
+    )
+
+    started_at = time.perf_counter()
+    try:
+        result = await asyncio.to_thread(
+            search_chunks,
+            query,
+            None if collection_id else user.id.hex,
+            collection_id,
+            payload.limit,
+            min_similarity,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    duration_ms = int((time.perf_counter() - started_at) * 1000)
+
+    await query_log.record(
+        endpoint="search",
+        query=query,
+        collection_id=collection_id,
+        user_id=user.id,
+        api_key_id=getattr(request.state, "api_key_id", None),
+        candidates=result["candidates"],
+        passing=len(result["matches"]),
+        best_similarity=result["best_similarity"],
+        threshold=result["threshold"],
+        abstained=bool(result["below_threshold"]),
+        matches=result["matches"],
+        generated=False,
+        duration_ms=duration_ms,
+    )
+
+    return SearchResponse(
+        matches=[SearchMatch.model_validate(m) for m in result["matches"]],
+        best_similarity=result["best_similarity"],
+        threshold=result["threshold"],
+        below_threshold=result["below_threshold"],
+        candidates=result["candidates"],
+        collection_id=collection_id,
+        duration_ms=duration_ms,
+    )
+
+
+# ---------- Public demo (no credentials, fixed synthetic corpus) -------------
+#
+# These two routes are the only unauthenticated read surface in the app, and
+# they exist so the capability can be shown to someone who has no account.
+# Three properties keep that defensible, and all three are enforced here
+# rather than left to the operator:
+#
+#   1. Scope is a single collection named by DEMO_COLLECTION_SLUG, resolved
+#      server-side. There is no request field that can change it, so a caller
+#      cannot reach another collection or any owner's private documents.
+#   2. No LLM call. Retrieval only — one local embedding plus one index
+#      lookup — so nothing in the corpus can leave the box via this route.
+#   3. Off by default. With the variable unset every demo route 404s, so a
+#      deployment that has not deliberately opted in has no public surface.
+#
+# The corpus itself must be synthetic. It is world-readable by design, so
+# pointing DEMO_COLLECTION_SLUG at real customer content would publish it.
+
+
+def _demo_slug() -> str | None:
+    slug = (os.getenv("DEMO_COLLECTION_SLUG") or "").strip()
+    return slug or None
+
+
+def _client_ip(request: Request) -> str:
+    """Client address for rate limiting, trusting one reverse-proxy hop.
+
+    nginx on this box sets X-Forwarded-For, and the app binds to loopback
+    only, so the left-most entry is the real client. Falls back to the socket
+    peer when the header is absent.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first[:64]
+    return request.client.host if request.client else "unknown"
+
+
+async def _demo_collection(session: AsyncSession) -> Collection:
+    slug = _demo_slug()
+    if slug is None:
+        raise HTTPException(status_code=404, detail="Demo is not enabled.")
+    row = (
+        await session.execute(select(Collection).where(Collection.slug == slug))
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Demo is not enabled.")
+    return row
+
+
+@router.get("/demo/info", response_model=DemoInfoResponse)
+async def demo_info(
+    session: AsyncSession = Depends(get_async_session),
+) -> DemoInfoResponse:
+    """Describe the demo corpus, so a public page can render honest numbers.
+
+    Returns `enabled: false` rather than an error when no demo is configured,
+    so the frontend can hide the widget instead of showing a broken panel.
+    """
+    slug = _demo_slug()
+    if slug is None:
+        return DemoInfoResponse(enabled=False)
+    collection = (
+        await session.execute(select(Collection).where(Collection.slug == slug))
+    ).scalar_one_or_none()
+    if collection is None:
+        return DemoInfoResponse(enabled=False)
+
+    record_count = (
+        await session.execute(
+            select(func.count(Document.id)).where(
+                Document.collection_id == collection.id,
+                Document.status == "ready",
+            )
+        )
+    ).scalar_one()
+    chunk_count = (
+        await session.execute(
+            text(
+                "SELECT count(*) FROM chunks WHERE collection_id = :cid"
+            ).bindparams(cid=collection.id)
+        )
+    ).scalar_one()
+
+    return DemoInfoResponse(
+        enabled=True,
+        name=collection.name,
+        description=collection.description,
+        record_count=int(record_count or 0),
+        chunk_count=int(chunk_count or 0),
+        threshold=(
+            collection.min_similarity
+            if collection.min_similarity is not None
+            else MIN_SIMILARITY
+        ),
+        embedding_model=EMBED_MODEL_NAME,
+        embedding_dimensions=EMBED_DIMENSION,
+    )
+
+
+@router.post("/demo/search", response_model=DemoSearchResponse)
+async def demo_search(
+    payload: DemoSearchRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_async_session),
+) -> DemoSearchResponse:
+    """Rank the demo corpus against a description. No credentials, no LLM."""
+    query = (payload.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query is required.")
+
+    collection = await _demo_collection(session)
+    limit_demo(_client_ip(request))
+
+    min_similarity = (
+        collection.min_similarity
+        if collection.min_similarity is not None
+        else None
+    )
+
+    started_at = time.perf_counter()
+    try:
+        result = await asyncio.to_thread(
+            search_chunks,
+            query,
+            None,  # never user-scoped — the collection is the only scope
+            collection.id,
+            payload.limit,
+            min_similarity,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    duration_ms = int((time.perf_counter() - started_at) * 1000)
+
+    # Logged too: the demo is where people phrase questions we have not thought
+    # of, which is exactly what the gap register is for. No user, no key, and
+    # the corpus is synthetic, so the row carries nothing sensitive.
+    await query_log.record(
+        endpoint="demo_search",
+        query=query,
+        collection_id=collection.id,
+        candidates=result["candidates"],
+        passing=len(result["matches"]),
+        best_similarity=result["best_similarity"],
+        threshold=result["threshold"],
+        abstained=bool(result["below_threshold"]),
+        matches=result["matches"],
+        generated=False,
+        duration_ms=duration_ms,
+    )
+
+    return DemoSearchResponse(
+        matches=[SearchMatch.model_validate(m) for m in result["matches"]],
+        best_similarity=result["best_similarity"],
+        threshold=result["threshold"],
+        below_threshold=result["below_threshold"],
+        candidates=result["candidates"],
+        duration_ms=duration_ms,
+    )
+
+
+# ---------- Answer endpoint (server-to-server) -------------------------------
+
+
+@router.post("/answer", response_model=AnswerResponse)
+async def answer(
+    payload: AnswerRequest,
+    request: Request,
+    user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
+    session: AsyncSession = Depends(get_async_session),
+) -> AnswerResponse:
+    """Answer one question from a collection, or abstain — stateless, one JSON reply.
+
+    This is the surface another application calls. It differs from `/api/chat`
+    in the ways that matter to a caller which is code rather than a person:
+
+      * no conversation to create or carry,
+      * one JSON response rather than an SSE stream to parse,
+      * `abstained` is an explicit field with the score and threshold behind
+        it, so the caller can branch (deflect vs escalate) on a number.
+
+    Scope: a collection-bound API key is restricted to its own collection and
+    `collection` in the body is ignored. A browser session or unbound key may
+    name a collection it owns, else it falls back to its own documents.
+    """
+    question = (payload.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question is required.")
+
+    limit_chat(user.id.hex)
+    await check_request_quota(user, session)
+    increment_request_count(user)
+    await session.commit()
+
+    collection_id = scope_collection_id
+    if collection_id is None and payload.collection:
+        # Accept either the opaque id or the human-facing slug.
+        row = (
+            await session.execute(
+                select(Collection).where(
+                    Collection.owner_user_id == user.id,
+                    (Collection.id == payload.collection)
+                    | (Collection.slug == payload.collection),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Collection not found")
+        collection_id = row.id
+
+    doc_ids: list[str] | None = None
+    if collection_id is None:
+        doc_ids = list(
+            (
+                await session.execute(
+                    select(Document.id).where(
+                        Document.user_id == user.id,
+                        Document.status == "ready",
+                    )
+                )
+            ).scalars().all()
+        )
+        if not doc_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="No documents available. Upload a PDF first.",
+            )
+
+    min_similarity = (
+        payload.min_similarity
+        if payload.min_similarity is not None
+        else await _collection_min_similarity(session, collection_id)
+    )
+
+    started_at = time.perf_counter()
+    parts: list[str] = []
+    sources: list[dict] = []
+    abstain: dict | None = None
+    error: str | None = None
+
+    async for ev in stream_chat_events(
+        user_id=user.id.hex,
+        question=question,
+        doc_ids_for_global=doc_ids,
+        collection_id=collection_id,
+        min_similarity=min_similarity,
+    ):
+        if ev.get("abstained"):
+            abstain = ev
+        elif "sources" in ev:
+            sources = ev["sources"] or []
+        elif ev.get("token"):
+            parts.append(ev["token"])
+        elif ev.get("error"):
+            error = str(ev["error"])
+
+    duration_ms = int((time.perf_counter() - started_at) * 1000)
+
+    await query_log.record(
+        endpoint="answer",
+        query=question,
+        collection_id=collection_id,
+        user_id=user.id,
+        api_key_id=getattr(request.state, "api_key_id", None),
+        candidates=abstain.get("retrieved") if abstain else len(sources),
+        passing=0 if abstain else len(sources),
+        best_similarity=(
+            abstain.get("best_similarity")
+            if abstain
+            else max(
+                (s.get("similarity") for s in sources
+                 if s.get("similarity") is not None),
+                default=None,
+            )
+        ),
+        threshold=abstain.get("threshold") if abstain else min_similarity,
+        abstained=abstain is not None,
+        matches=sources,
+        generated=abstain is None and bool(parts),
+        duration_ms=duration_ms,
+    )
+
+    if abstain is not None:
+        return AnswerResponse(
+            answer=None,
+            abstained=True,
+            reason=str(abstain.get("reason") or "below_threshold"),
+            best_similarity=abstain.get("best_similarity"),
+            threshold=abstain.get("threshold"),
+            sources=[],
+            collection_id=collection_id,
+            duration_ms=duration_ms,
+        )
+
+    content = "".join(parts)
+    if not content:
+        # Generation failed (bad credentials, provider outage). This is an
+        # upstream fault, not an abstention — the caller must be able to tell
+        # the difference, so it is a 502 rather than a quiet empty answer.
+        raise HTTPException(
+            status_code=502,
+            detail=error or "The answer engine returned no content.",
+        )
+
+    return AnswerResponse(
+        answer=content,
+        abstained=False,
+        reason=None,
+        best_similarity=max(
+            (s.get("similarity") for s in sources if s.get("similarity") is not None),
+            default=None,
+        ),
+        threshold=None,
+        sources=[SourceRef.model_validate(s) for s in sources],
+        collection_id=collection_id,
+        duration_ms=duration_ms,
+    )

@@ -65,3 +65,10 @@ yarn-error.log*
 # ---------- Misc ----------
 *.pem
 *.key
+
+# Local embedding-model cache (downloaded at runtime, ~65 MB) — never commit.
+.fastembed_cache/
+backend/.cache/
+
+# Sync watermarks — local runtime state, not code
+backend/.sync-state/

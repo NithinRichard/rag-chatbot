@@ -815,3 +815,51 @@ export async function apiVerify(token: string): Promise<void> {
     throw new Error(msg || `Verification failed (${res.status})`);
   }
 }
+
+// ---------- Public demo (no credentials) ----------
+
+export interface DemoInfo {
+  enabled: boolean;
+  name: string | null;
+  description: string | null;
+  record_count: number;
+  chunk_count: number;
+  threshold: number | null;
+  embedding_model: string | null;
+  embedding_dimensions: number | null;
+}
+
+export interface DemoMatch {
+  doc_id: string | null;
+  external_id: string | null;
+  source: string | null;
+  page: number | null;
+  similarity: number;
+  snippet: string | null;
+}
+
+export interface DemoSearchResult {
+  matches: DemoMatch[];
+  best_similarity: number | null;
+  threshold: number | null;
+  below_threshold: boolean;
+  candidates: number;
+  duration_ms: number | null;
+}
+
+export async function getDemoInfo(): Promise<DemoInfo> {
+  const res = await fetch(`${API_BASE}/demo/info`);
+  return handle<DemoInfo>(res);
+}
+
+export async function demoSearch(
+  query: string,
+  limit = 5
+): Promise<DemoSearchResult> {
+  const res = await fetch(`${API_BASE}/demo/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query, limit }),
+  });
+  return handle<DemoSearchResult>(res);
+}
