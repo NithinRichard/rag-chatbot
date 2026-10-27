@@ -23,6 +23,7 @@ class UserUpdate(schemas.BaseUserUpdate):
 class DocumentOut(BaseModel):
     id: str
     filename: str
+    collection_id: str | None = None
     chunks: int
     status: str
     error_message: str | None = None
@@ -125,6 +126,110 @@ class SourceRef(BaseModel):
     page: int | None = None
     source: str | None = None
     doc_id: str | None = None
+    # Cosine similarity of the cited chunk against the question. Present for
+    # live answers; absent on citations stored before this field existed.
+    similarity: float | None = None
+
+
+# ---------- Answer endpoint (server-to-server) ----------
+
+class AnswerRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=4000)
+    # Collection id or slug. Ignored when the API key is already bound to a
+    # collection — a bound key cannot widen its own scope.
+    collection: str | None = Field(default=None, max_length=80)
+    # Per-request threshold override, for tuning and evaluation runs.
+    min_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class AnswerResponse(BaseModel):
+    """One answer, or an abstention with the number behind it."""
+
+    answer: str | None = None
+    abstained: bool = False
+    reason: str | None = None
+    best_similarity: float | None = None
+    threshold: float | None = None
+    sources: list[SourceRef] = Field(default_factory=list)
+    collection_id: str | None = None
+    duration_ms: int | None = None
+
+
+# ---------- Search endpoint (retrieval only, no generation) ----------
+
+class SearchRequest(BaseModel):
+    """Ask which indexed records resemble a piece of text."""
+
+    query: str = Field(..., min_length=1, max_length=8000)
+    # Collection id or slug. Ignored when the API key is bound to a collection.
+    collection: str | None = Field(default=None, max_length=80)
+    limit: int = Field(default=5, ge=1, le=25)
+    min_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class SearchMatch(BaseModel):
+    doc_id: str | None = None
+    # The calling system's own key, when the record was indexed with one.
+    # This is what a caller resolves against its own database.
+    external_id: str | None = None
+    source: str | None = None
+    page: int | None = None
+    similarity: float
+    snippet: str | None = None
+
+
+class SearchResponse(BaseModel):
+    """Ranked matches, or an empty list with the score that fell short.
+
+    There is deliberately no `answer` field: this endpoint makes no LLM call,
+    so nothing indexed is sent to a third party, and the reply is a ranking
+    rather than prose.
+    """
+
+    matches: list[SearchMatch] = Field(default_factory=list)
+    best_similarity: float | None = None
+    threshold: float | None = None
+    below_threshold: bool = False
+    candidates: int = 0
+    collection_id: str | None = None
+    duration_ms: int | None = None
+
+
+# ---------- Public demo (fixed synthetic corpus, no credentials) ----------
+
+class DemoSearchRequest(BaseModel):
+    """A query against the public demo corpus."""
+
+    query: str = Field(..., min_length=1, max_length=2000)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class DemoSearchResponse(BaseModel):
+    """Ranked demo matches, or the score that fell short of the threshold.
+
+    Deliberately omits `collection_id`: the demo reads one fixed corpus, and
+    an unauthenticated caller has no business learning internal identifiers.
+    """
+
+    matches: list[SearchMatch] = Field(default_factory=list)
+    best_similarity: float | None = None
+    threshold: float | None = None
+    below_threshold: bool = False
+    candidates: int = 0
+    duration_ms: int | None = None
+
+
+class DemoInfoResponse(BaseModel):
+    """Whether a demo corpus is configured, and what is in it."""
+
+    enabled: bool = False
+    name: str | None = None
+    description: str | None = None
+    record_count: int = 0
+    chunk_count: int = 0
+    threshold: float | None = None
+    embedding_model: str | None = None
+    embedding_dimensions: int | None = None
 
 
 class MessageOut(BaseModel):
@@ -261,12 +366,16 @@ class BriefPublic(BaseModel):
 
 class ApiKeyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    # Bind the key to a collection. A bound key can retrieve only that
+    # collection — not the owner's private documents.
+    collection_id: str | None = Field(default=None, max_length=32)
 
 
 class ApiKeyCreateResponse(BaseModel):
     id: uuid.UUID
     key: str
     name: str
+    collection_id: str | None = None
     created_at: datetime
 
 
@@ -274,9 +383,61 @@ class ApiKeyListItem(BaseModel):
     id: uuid.UUID
     name: str
     key_prefix: str
+    collection_id: str | None = None
     last_used_at: datetime | None = None
     is_active: bool
     created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+# ---------- Collections ----------
+
+class CollectionCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    slug: str = Field(..., min_length=2, max_length=80, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    description: str | None = Field(default=None, max_length=2000)
+    # Per-collection abstain threshold. None == deployment default.
+    min_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CollectionUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+    min_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CollectionOut(BaseModel):
+    id: str
+    slug: str
+    name: str
+    description: str | None = None
+    min_similarity: float | None = None
+    created_at: datetime
+    document_count: int = 0
+    chunk_count: int = 0
+
+    model_config = {"from_attributes": True}
+
+
+class CollectionAssign(BaseModel):
+    """Move a document into this collection, or out of any collection."""
+
+    document_id: str = Field(..., min_length=1, max_length=32)
+
+
+class GapOut(BaseModel):
+    """One question the corpus could not answer.
+
+    `best_ever` is the diagnostic: near the threshold means the material is
+    probably there and retrieves badly; far below means it was never written.
+    """
+
+    question: str
+    asks: int
+    best_ever: float | None = None
+    threshold: float | None = None
+    last_asked: datetime
 
     model_config = {"from_attributes": True}
 

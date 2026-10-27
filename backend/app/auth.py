@@ -140,6 +140,12 @@ async def get_api_key(
     api_key_row.last_used_at = datetime.now(timezone.utc)
     await session.commit()
 
+    # Record the authenticating key on the request so downstream dependencies
+    # can read its collection binding. The auth dependencies all return a bare
+    # `User`, which cannot express "this caller is scoped to collection X".
+    request.state.api_key_id = api_key_row.id
+    request.state.api_key_collection_id = api_key_row.collection_id
+
     user_result = await session.execute(select(User).where(User.id == api_key_row.user_id))
     user = user_result.scalar_one_or_none()
     if user is None or not user.is_active:
@@ -147,6 +153,15 @@ async def get_api_key(
     if not user.is_verified:
         raise HTTPException(status_code=403, detail="Email verification required")
     return user
+
+
+def api_key_collection_id(request: Request) -> str | None:
+    """The collection this request's API key is bound to, if any.
+
+    Returns None for browser (JWT) sessions and for unbound keys, which both
+    mean "scope to the caller's own documents".
+    """
+    return getattr(request.state, "api_key_collection_id", None)
 
 
 async def require_superuser(
