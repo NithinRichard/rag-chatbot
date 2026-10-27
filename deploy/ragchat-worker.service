@@ -1,0 +1,54 @@
+# systemd unit — rag.fadafad.com indexing worker (Redis + RQ)
+#
+# Runs backend/worker_entrypoint.py, not the bare `rq worker` CLI — the repo
+# wraps it to set socket_keepalive and health_check_interval, without which the
+# worker dies every ~6 minutes while idle.
+#
+# Install:
+#   cp /opt/dev/rag-chatbot/deploy/ragchat-worker.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ragchat-worker
+# Queue depth:
+#   redis-cli -n 5 llen rq:queue:document-indexing
+# Logs:
+#   journalctl -u ragchat-worker -n 50   ·   tail -f /var/log/ragchat-worker.log
+
+[Unit]
+Description=RAG chatbot indexing worker — RQ (rag.fadafad.com)
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
+# The worker is useless without the schema the API's lifespan migration
+# creates, so prefer the API first. Deliberately Wants= and not Requires=:
+# an API crash should not take the queue down with it.
+Wants=ragchat-api.service
+After=ragchat-api.service
+StartLimitBurst=5
+StartLimitIntervalSec=120
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/dev/rag-chatbot/backend
+EnvironmentFile=/opt/dev/rag-chatbot/backend/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/root
+# Shares the API's model cache rather than downloading a second copy.
+Environment=FASTEMBED_CACHE_PATH=/opt/dev/rag-chatbot/data/.fastembed
+ExecStart=/opt/dev/rag-chatbot/backend/.venv/bin/python worker_entrypoint.py
+Restart=always
+RestartSec=5
+# An in-flight embedding job on a 500-page PDF must not be killed mid-write,
+# or the document is left stuck in a non-terminal indexing status.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+NoNewPrivileges=true
+LimitNOFILE=8192
+# Embeds in batches of 32 under onnxruntime; peak is higher than the API's.
+MemoryMax=2G
+# journald — see the note in ragchat-api.service.
+#   journalctl -u ragchat-worker -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ragchat-worker
+
+[Install]
+WantedBy=multi-user.target

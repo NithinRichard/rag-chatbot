@@ -1,0 +1,110 @@
+# rag.fadafad.com — RAG chatbot (AI Document Search)
+#
+# Static React bundle served straight off disk; /api reverse-proxied to the
+# uvicorn process on 127.0.0.1:3261 (systemd: ragchat-api.service). Same-origin
+# by design — the frontend's API_BASE defaults to "/api" (src/lib/api.ts), so
+# no VITE_API_BASE is needed and CORS never comes into play in the browser.
+#
+# TLS uses the shared *.fadafad.com wildcard cert, so there is no per-host
+# certbot lineage to renew. Note the single label: "rag.fadafad.com", never
+# "rag.<something>.fadafad.com" — the wildcard covers one level only.
+#
+# Install:
+#   cp /opt/dev/rag-chatbot/deploy/rag.fadafad.com.nginx /etc/nginx/sites-available/rag.fadafad.com
+#   ln -sfn /etc/nginx/sites-available/rag.fadafad.com /etc/nginx/sites-enabled/
+#   nginx -t && systemctl reload nginx
+#
+# Rebuild the frontend after a code change:
+#   cd /opt/dev/rag-chatbot/frontend
+#   NODE_ENV=development npm install --include=dev   # /root/.npmrc sets omit=dev
+#   NODE_ENV=production  npm run build               # -> dist/
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name rag.fadafad.com;
+    return 301 https://rag.fadafad.com$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name rag.fadafad.com;
+
+    ssl_certificate     /etc/nginx/ssl/fadafad-wildcard/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/fadafad-wildcard/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    root /opt/dev/rag-chatbot/frontend/dist;
+    index index.html;
+
+    # Document uploads are PDFs. The app enforces its own per-tier storage
+    # quota and a 500-page / 8000-chunk cap; this is just the edge ceiling so
+    # an oversized body is rejected before it is buffered to disk.
+    client_max_body_size 50m;
+    client_body_timeout 120s;
+    client_header_timeout 15s;
+
+    # Private deployment — keep it out of search indexes at the edge.
+    location = /robots.txt {
+        add_header Content-Type text/plain;
+        return 200 "User-agent: *\nDisallow: /\n";
+    }
+
+    # ── Server-Sent Events ───────────────────────────────────────────────────
+    # Two endpoints stream text/event-stream: POST /api/chat (token-by-token
+    # answers) and GET /api/documents/{id}/status/stream (indexing progress).
+    # proxy_buffering must be off or nginx holds the whole response and the UI
+    # appears frozen until generation finishes. Matched before the generic
+    # /api/ block below, hence the regex.
+    location ~ ^/api/(chat$|documents/[^/]+/status/stream$) {
+        proxy_pass http://127.0.0.1:3261;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        # A long answer over a slow upstream can idle between tokens.
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:3261;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        # Upload + synchronous embedding of a large PDF can exceed the 60s
+        # default before the job is handed to the RQ queue.
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # Vite emits content-hashed filenames under /assets, so these are safe to
+    # cache immutably. index.html deliberately is not (see below).
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        access_log off;
+        try_files $uri =404;
+    }
+
+    # SPA fallback: react-router owns client-side routes, so any unmatched
+    # path must return index.html rather than 404. must-revalidate keeps a
+    # stale shell from pinning users to an old asset manifest after a deploy.
+    location / {
+        add_header Cache-Control "no-cache, must-revalidate";
+        try_files $uri $uri/ /index.html;
+    }
+
+    access_log /var/log/nginx/rag.access.log;
+    error_log  /var/log/nginx/rag.error.log;
+}
