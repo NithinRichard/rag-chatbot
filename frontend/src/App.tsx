@@ -3,9 +3,9 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "./lib/auth";
 import { ToastProvider } from "./lib/toast";
 import { ProtectedRoute } from "./components/ProtectedRoute";
+import { RootRoute } from "./components/RootRoute";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
-import { DashboardPage } from "./pages/DashboardPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AdminPage } from "./pages/AdminPage";
 import { SharedAnswerPage } from "./pages/SharedAnswerPage";
@@ -43,8 +43,9 @@ export default function App() {
               <Route path="/b/:id" element={<SharedBriefPage />} />
               <Route path="/privacy" element={<PrivacyPage />} />
               <Route path="/terms" element={<TermsPage />} />
+              {/* Public landing for visitors, workspace for signed-in users. */}
+              <Route path="/" element={<RootRoute />} />
               <Route element={<ProtectedRoute />}>
-                <Route path="/" element={<DashboardPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="/admin" element={<AdminPage />} />
                 <Route path="/brief/:id" element={<BriefPage />} />
