@@ -18,9 +18,11 @@ import {
   listAdminUsers,
   listBillingPayments,
   listApiKeys,
+  listCollections,
   listConversations,
   listDocuments,
   listShares,
+  searchCollection,
   renameConversation,
   revokeShare,
   revokeApiKey,
@@ -35,6 +37,9 @@ import {
   type ApiKeyListItem,
   type BillingPayment,
   type BillingStatus,
+  type CollectionOut,
+  type SearchBody,
+  type SearchResult,
   type Conversation,
   type ConversationDetail,
   type DocumentIntelligenceOut,
@@ -52,6 +57,7 @@ const STATS_KEY = ["stats"] as const;
 const CONVS_KEY = ["conversations"] as const;
 const intelKey = (docId: string) => ["document-intelligence", docId] as const;
 const API_KEYS_KEY = ["api-keys"] as const;
+const COLLECTIONS_KEY = ["collections"] as const;
 const BILLING_KEY = ["billing-status"] as const;
 const BILLING_PAYMENTS_KEY = ["billing-payments"] as const;
 const SHARES_KEY = ["shares"] as const;
@@ -327,6 +333,30 @@ export function useStats() {
     queryFn: () => getStats(token!),
     enabled: !!token,
     staleTime: 15_000,
+  });
+}
+
+// ── Collections + retrieval-only search ──────────────────────────────────────
+
+export function useCollections() {
+  const { token } = useAuth();
+  return useQuery<CollectionOut[]>({
+    queryKey: COLLECTIONS_KEY,
+    queryFn: () => listCollections(token!),
+    enabled: !!token,
+    staleTime: 60_000,
+  });
+}
+
+/**
+ * One explicit search. A mutation rather than a query on purpose: retrieval
+ * costs an embedding plus an index lookup and runs ~1.3 s warm, so it must
+ * fire when the user asks for it and never on keystroke.
+ */
+export function useSearchMutation() {
+  const { token } = useAuth();
+  return useMutation<SearchResult, Error, SearchBody>({
+    mutationFn: (body) => searchCollection(token!, body),
   });
 }
 

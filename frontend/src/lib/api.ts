@@ -816,6 +816,78 @@ export async function apiVerify(token: string): Promise<void> {
   }
 }
 
+// ---------- Collections + retrieval-only search (session-authenticated) -----
+
+export interface CollectionOut {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  /** The collection's calibrated abstain floor. */
+  min_similarity: number;
+  created_at: string;
+  document_count: number;
+  chunk_count: number;
+}
+
+export interface SearchMatch {
+  doc_id: string | null;
+  /** The source system's own key for the record (e.g. `worklog:<uuid>`). */
+  external_id: string | null;
+  source: string | null;
+  page: number | null;
+  similarity: number;
+  snippet: string | null;
+}
+
+export interface SearchResult {
+  matches: SearchMatch[];
+  best_similarity: number | null;
+  threshold: number | null;
+  /** Something was retrieved, but nothing cleared the floor. */
+  below_threshold: boolean;
+  candidates: number;
+  collection_id: string | null;
+  duration_ms: number | null;
+}
+
+export interface SearchBody {
+  query: string;
+  /** Collection id or slug. Must be one the signed-in user owns. */
+  collection?: string | null;
+  limit?: number;
+  /** Overrides the collection's floor for this query only. */
+  min_similarity?: number | null;
+}
+
+export async function listCollections(token: string): Promise<CollectionOut[]> {
+  const res = await fetch(`${API_BASE}/collections`, {
+    headers: authHeader(token),
+  });
+  return handle<CollectionOut[]>(res);
+}
+
+/**
+ * Rank indexed records against a piece of text. Retrieval only — the server
+ * makes no LLM call on this path, so nothing indexed leaves the box.
+ */
+export async function searchCollection(
+  token: string,
+  body: SearchBody
+): Promise<SearchResult> {
+  const res = await fetch(`${API_BASE}/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({
+      query: body.query,
+      collection: body.collection ?? null,
+      limit: body.limit ?? 5,
+      min_similarity: body.min_similarity ?? null,
+    }),
+  });
+  return handle<SearchResult>(res);
+}
+
 // ---------- Public demo (no credentials) ----------
 
 export interface DemoInfo {
