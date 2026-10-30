@@ -1846,6 +1846,7 @@ async def search(
             collection_id,
             payload.limit,
             min_similarity,
+            payload.dedupe_by_group,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1873,6 +1874,7 @@ async def search(
         threshold=result["threshold"],
         below_threshold=result["below_threshold"],
         candidates=result["candidates"],
+        collapsed=result.get("collapsed", 0),
         collection_id=collection_id,
         duration_ms=duration_ms,
     )

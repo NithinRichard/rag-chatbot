@@ -141,6 +141,15 @@ export function SearchPage() {
           // 0 disables the floor, which is how a near-miss view is produced:
           // the same ranking, with nothing filtered out.
           min_similarity: near ? 0 : null,
+          // One hit per upstream task. A task collects a work-log line per
+          // engineer per day, so without this three consecutive days of one
+          // engagement routinely take three of five slots — and the slots
+          // they take are the other customers who hit the same problem,
+          // which is the only reason this page is worth opening. Measured
+          // over the 146 queries already logged: 26.8% of returned slots
+          // were a repeat, and collapsing them lifted distinct customers in
+          // the top five from 3.43 to 3.93.
+          dedupe_by_group: true,
         },
         {
           onSuccess: (data) => setResult(data),
@@ -257,7 +266,15 @@ export function SearchPage() {
           : result.best_similarity.toFixed(3);
       return `No match above the floor. Best of ${result.candidates} candidates scored ${best} against a floor of ${result.threshold}.`;
     }
-    return `${matches.length} of ${result.candidates} candidates above floor ${result.threshold} · ${result.duration_ms} ms`;
+    // Say what was folded away rather than let it vanish — a reader who
+    // counts five rows should know how many records are behind them.
+    const folded =
+      result.collapsed > 0
+        ? ` · ${result.collapsed} repeat${
+            result.collapsed === 1 ? "" : "s"
+          } of a task already shown, folded in`
+        : "";
+    return `${matches.length} of ${result.candidates} candidates above floor ${result.threshold}${folded} · ${result.duration_ms} ms`;
   })();
 
   // The box can be edited after a search, which would otherwise leave rows on
@@ -406,7 +423,8 @@ export function SearchPage() {
               className="mt-1.5 font-mono text-[10px] text-[var(--color-ink-muted)]"
             >
               Enter searches · Shift+Enter adds a line · matches meaning, so it
-              finds records that share no words with what you typed
+              finds records that share no words with what you typed · at most
+              one result per task
             </p>
           </div>
 
@@ -591,6 +609,10 @@ function ResultRow({
 }) {
   const { project, title, person, date } = splitSource(match.source);
   const tone = scoreTone(match.similarity, threshold);
+  // Siblings on the same task were folded into this row instead of taking
+  // their own slots. Say so — a suppressed record the reader cannot see is
+  // worse than a crowded list, because they cannot tell it happened.
+  const siblings = (match.group_size ?? 1) - 1;
 
   return (
     <li>
@@ -618,6 +640,15 @@ function ResultRow({
             <span className="block font-serif text-sm text-ink">{title}</span>
             <span className="block mt-1 font-mono text-[10px] text-[var(--color-ink-muted)] truncate">
               {[project, person, date].filter(Boolean).join(" · ")}
+              {siblings > 0 && (
+                // The separator is part of the text, not a margin: read aloud,
+                // "2025-04-08 + 3 more" must not run together as one token.
+                <span className="text-ink">
+                  {" · + "}
+                  {siblings} more entr{siblings === 1 ? "y" : "ies"} on this
+                  task
+                </span>
+              )}
             </span>
           </span>
           <CornerDownLeft

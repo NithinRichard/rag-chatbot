@@ -160,6 +160,16 @@ class Document(Base):
     external_id: Mapped[str | None] = mapped_column(
         String(255), index=True, nullable=True
     )
+    # The upstream *parent* this record is one piece of ("task:<uuid>"), when
+    # the sync job knows of one. Several documents legitimately share it: one
+    # work-log line per engineer per day on the same task. Retrieval can be
+    # asked to return at most one hit per group, so three consecutive days of
+    # one task cannot occupy three of five slots. NULL — browser uploads, and
+    # every record whose sync has no notion of a parent — groups with nothing
+    # and is never collapsed against another row.
+    group_key: Mapped[str | None] = mapped_column(
+        String(128), index=True, nullable=True
+    )
     chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ready")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

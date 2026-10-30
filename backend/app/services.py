@@ -804,6 +804,7 @@ def index_text_record(
     collection_id: str | None = None,
     doc_id: str | None = None,
     external_id: str | None = None,
+    group_key: str | None = None,
 ) -> ProcessedPDF:
     """Index a plain-text record — no PDF, no file on disk.
 
@@ -816,6 +817,11 @@ def index_text_record(
     so a retrieved chunk still names where it came from. Idempotency is the
     caller's business: pass a stable `doc_id` and the existing chunks are
     replaced rather than duplicated, which is what a re-run of a sync needs.
+
+    `group_key` names the upstream parent this record is one piece of, when
+    the sync knows of one. It changes nothing about indexing; it is what lets
+    a later search return one hit per parent instead of five fragments of the
+    same one. Leave it None when the records are genuinely independent.
     """
     body = _clean_extracted_text(text_body or "")
     if not body.strip():
@@ -835,16 +841,19 @@ def index_text_record(
         session.execute(
             text("""
                 INSERT INTO documents
-                    (id, user_id, collection_id, filename, external_id, chunks,
+                    (id, user_id, collection_id, filename, external_id,
+                     group_key, chunks,
                      status, page_count, char_count, indexed_chunks,
                      total_chunks, intelligence_status, created_at)
                 VALUES
                     (:id, :user_id, :collection_id, :filename, :external_id,
+                     :group_key,
                      :n, 'ready', 1, :chars, :n, :n, 'skipped', NOW())
                 ON CONFLICT (id) DO UPDATE SET
                     filename = EXCLUDED.filename,
                     collection_id = EXCLUDED.collection_id,
                     external_id = EXCLUDED.external_id,
+                    group_key = EXCLUDED.group_key,
                     chunks = EXCLUDED.chunks,
                     status = 'ready',
                     char_count = EXCLUDED.char_count,
@@ -857,6 +866,7 @@ def index_text_record(
                 "collection_id": collection_id,
                 "filename": title[:512],
                 "external_id": (external_id or None) and external_id[:255],
+                "group_key": (group_key or None) and group_key[:128],
                 "n": len(pieces),
                 "chars": len(body),
             },
@@ -886,6 +896,7 @@ def search_chunks(
     collection_id: str | None = None,
     limit: int = TOP_K,
     min_similarity: float | None = None,
+    dedupe_by_group: bool = False,
 ) -> dict:
     """Rank records against a query and return the scores. No LLM involved.
 
@@ -897,6 +908,19 @@ def search_chunks(
 
     Results are collapsed to one row per source record, keeping its best
     chunk, because the question "which records match" is answered in records.
+
+    `dedupe_by_group` collapses one step further, to one row per
+    `documents.group_key` — the upstream parent several records share. It is
+    opt-in so that no existing caller's results change: duplicate detection
+    (`eval_duplicate_detection.py`) specifically wants every near-identical
+    record back, and the public demo corpus has no groups at all. The page
+    that lists prior work sets it, because there the repeats are the defect:
+    26.8% of returned slots were a task already shown, and the slots they
+    displaced were other customers.
+
+    Suppressed records are not hidden silently — each surviving hit carries
+    `group_size`, the number of records its group contributed, so a caller can
+    say "and 2 more entries on this task" rather than quietly dropping them.
     """
     q = (query or "").strip()
     if not q:
@@ -913,7 +937,11 @@ def search_chunks(
             document_id=None,
             # Over-fetch: several chunks can belong to one record, and the
             # caller asked for `limit` records, not `limit` fragments.
-            limit=max(limit * 4, limit),
+            # De-duplicating by group discards further rows after that, so it
+            # needs a deeper pool or it returns short — measured crowding is
+            # ~27% of slots, and the extra headroom covers the tail where one
+            # task supplies most of the candidates.
+            limit=max(limit * (8 if dedupe_by_group else 4), limit),
             collection_id=collection_id,
         )
 
@@ -936,26 +964,64 @@ def search_chunks(
         best_by_doc.values(), key=lambda r: r["similarity"], reverse=True
     )
     best = ordered[0]["similarity"] if ordered else None
-    passing = [r for r in ordered if r["similarity"] >= threshold][:limit]
+    above = [r for r in ordered if r["similarity"] >= threshold]
 
     # Attach the caller's own key for each hit, so the result can be resolved
-    # against the system of record rather than against our opaque ids.
-    if passing:
+    # against the system of record rather than against our opaque ids. This
+    # runs over every candidate that cleared the floor rather than only the
+    # `limit` that will be shown, because `group_key` is what decides which
+    # those are — one query either way.
+    if above:
         with SyncSessionLocal() as session:
-            ext_rows = session.execute(
+            meta_rows = session.execute(
                 text(
-                    "SELECT id, external_id FROM documents WHERE id = ANY(:ids)"
+                    "SELECT id, external_id, group_key FROM documents "
+                    "WHERE id = ANY(:ids)"
                 ),
-                {"ids": [r["doc_id"] for r in passing]},
+                {"ids": [r["doc_id"] for r in above]},
             ).all()
-        ext_by_id = {r[0]: r[1] for r in ext_rows}
-        for r in passing:
-            r["external_id"] = ext_by_id.get(r["doc_id"])
+        meta_by_id = {r[0]: (r[1], r[2]) for r in meta_rows}
+        for r in above:
+            ext, grp = meta_by_id.get(r["doc_id"], (None, None))
+            r["external_id"] = ext
+            r["group_key"] = grp
+
+    collapsed = 0
+    if dedupe_by_group:
+        kept: list[dict] = []
+        first_of_group: dict[str, dict] = {}
+        for r in above:
+            group = r.get("group_key")
+            if not group:
+                # No upstream parent recorded, so this record groups with
+                # nothing. Collapsing all such rows together would merge
+                # unrelated documents — exactly the wrong failure.
+                r["group_size"] = 1
+                kept.append(r)
+                continue
+            first = first_of_group.get(group)
+            if first is None:
+                first_of_group[group] = r
+                r["group_size"] = 1
+                kept.append(r)
+            else:
+                # `above` is score-ordered, so the row already kept is the
+                # group's best. The rest become a count on it.
+                first["group_size"] += 1
+                collapsed += 1
+        passing = kept[:limit]
+    else:
+        passing = above[:limit]
 
     return {
         "matches": passing,
         "scanned": len(rows),
         "candidates": len(ordered),
+        # Records suppressed because a higher-scoring record from the same
+        # upstream parent was already returned. Counted over the candidates
+        # that cleared the floor, so it is a floor itself, not a census of
+        # every sibling in the corpus.
+        "collapsed": collapsed,
         "best_similarity": best,
         "threshold": round(threshold, 4),
         # True when something was retrieved but nothing cleared the floor —

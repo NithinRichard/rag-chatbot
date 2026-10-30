@@ -165,6 +165,11 @@ class SearchRequest(BaseModel):
     collection: str | None = Field(default=None, max_length=80)
     limit: int = Field(default=5, ge=1, le=25)
     min_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Return at most one hit per upstream parent (`documents.group_key`).
+    # Opt-in, and False by default on purpose: a caller doing duplicate
+    # detection wants every near-identical record back — collapsing them
+    # would delete its answer. A caller listing prior work wants the opposite.
+    dedupe_by_group: bool = False
 
 
 class SearchMatch(BaseModel):
@@ -172,6 +177,13 @@ class SearchMatch(BaseModel):
     # The calling system's own key, when the record was indexed with one.
     # This is what a caller resolves against its own database.
     external_id: str | None = None
+    # The upstream parent this record is one piece of, when the sync job
+    # recorded one ("task:<uuid>"). NULL for records with no parent.
+    group_key: str | None = None
+    # How many retrieved records this hit stands for, itself included. Set
+    # only when `dedupe_by_group` was requested; > 1 means siblings were
+    # suppressed and the caller can offer them rather than drop them silently.
+    group_size: int | None = None
     source: str | None = None
     page: int | None = None
     similarity: float
@@ -191,6 +203,9 @@ class SearchResponse(BaseModel):
     threshold: float | None = None
     below_threshold: bool = False
     candidates: int = 0
+    # Records withheld because a better-scoring sibling from the same upstream
+    # parent was already returned. Always 0 unless `dedupe_by_group` was set.
+    collapsed: int = 0
     collection_id: str | None = None
     duration_ms: int | None = None
 

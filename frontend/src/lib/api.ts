@@ -834,6 +834,14 @@ export interface SearchMatch {
   doc_id: string | null;
   /** The source system's own key for the record (e.g. `worklog:<uuid>`). */
   external_id: string | null;
+  /** The upstream parent this record belongs to (e.g. `task:<uuid>`). */
+  group_key: string | null;
+  /**
+   * How many retrieved records this row stands for, itself included. Only
+   * set when `dedupe_by_group` was requested; > 1 means siblings from the
+   * same task were folded into this row rather than taking their own slots.
+   */
+  group_size: number | null;
   source: string | null;
   page: number | null;
   similarity: number;
@@ -847,6 +855,8 @@ export interface SearchResult {
   /** Something was retrieved, but nothing cleared the floor. */
   below_threshold: boolean;
   candidates: number;
+  /** Records withheld because a better sibling from the same task was shown. */
+  collapsed: number;
   collection_id: string | null;
   duration_ms: number | null;
 }
@@ -858,6 +868,12 @@ export interface SearchBody {
   limit?: number;
   /** Overrides the collection's floor for this query only. */
   min_similarity?: number | null;
+  /**
+   * Return at most one hit per upstream task. Off by default server-side so
+   * that no existing API caller's results move; this page turns it on,
+   * because here the repeats displace other customers.
+   */
+  dedupe_by_group?: boolean;
 }
 
 export async function listCollections(token: string): Promise<CollectionOut[]> {
@@ -883,6 +899,7 @@ export async function searchCollection(
       collection: body.collection ?? null,
       limit: body.limit ?? 5,
       min_similarity: body.min_similarity ?? null,
+      dedupe_by_group: body.dedupe_by_group ?? false,
     }),
   });
   return handle<SearchResult>(res);
