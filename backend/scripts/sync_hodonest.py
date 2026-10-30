@@ -18,6 +18,8 @@ Usage:
     .venv/bin/python scripts/sync_hodonest.py --collection support-tickets
     .venv/bin/python scripts/sync_hodonest.py --collection support-tickets --full
     .venv/bin/python scripts/sync_hodonest.py --collection support-tickets --dry-run
+    .venv/bin/python scripts/sync_hodonest.py --collection support-tickets \
+        --backfill-titles      # rewrite the stored provenance line, embed nothing
 
 Reaching the source database:
     * same host (this box) -> the default, `sudo -u postgres psql -d hodonest`,
@@ -67,8 +69,14 @@ SELECT coalesce(json_agg(r), '[]'::json)::text FROM (
          t.ticket_number::text AS num,
          t.subject AS subject,
          coalesce(t.description, '') AS description,
+         coalesce(p.name, '') AS site,
+         trim(coalesce(u.first_name, '') || ' ' || coalesce(u.last_name, ''))
+             AS assignee,
+         to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS raised_on,
          to_char(t.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS') AS updated_at
     FROM ticket t
+    LEFT JOIN project p ON p.id = t.project_id
+    LEFT JOIN "user" u ON u.id = t.assignee_id
    WHERE t.status <> 'deleted'
      AND length(coalesce(t.subject, '')) >= 10
      AND t.updated_at > %(since)s::timestamptz
@@ -77,6 +85,11 @@ SELECT coalesce(json_agg(r), '[]'::json)::text FROM (
 ) r
 """
 
+# Who has worked here is not what we index. `customer.name` on a ticket is the
+# reporting *contact* (a person: "Ashiq", "Keerthana"), while `project.name` is
+# the hospital or lab the ticket belongs to. The site is the column that makes
+# a cross-customer result readable, so the provenance line carries the project.
+
 
 def clean(raw: str, cap: int) -> str:
     txt = TAG_RE.sub(" ", raw or "")
@@ -84,6 +97,30 @@ def clean(raw: str, cap: int) -> str:
         txt = txt.replace(k, v)
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt[:cap]
+
+
+def build_title(r: dict) -> str:
+    """The provenance line a reader sees above each hit.
+
+    Shape is `site · #num subject · assignee · raised-on`, deliberately the
+    same four `·`-separated fields the work-log corpus emits, because the
+    search page splits that line back into columns. Emitting a bare subject
+    instead would render every ticket as one undifferentiated string with no
+    customer — the single most useful field — so this is a data fix for what
+    would otherwise be a UI problem.
+
+    The separator is stripped from each field rather than trusted: one subject
+    containing a `·` would push the line to five parts and the page would fall
+    back to showing the raw string for that row alone.
+    """
+    def part(v: str, cap: int) -> str:
+        return clean((v or "").replace("·", "-"), cap)
+
+    site = part(r.get("site", ""), 80) or "(no project recorded)"
+    subject = part(f"#{r['num']} {r['subject']}", 300)
+    who = part(r.get("assignee", ""), 60) or "unassigned"
+    day = part(r.get("raised_on", ""), 10)
+    return " · ".join([site, subject, who, day])[:512]
 
 
 def fetch_rows(db: str, since: str, limit: int, dsn: str | None) -> list[dict]:
@@ -109,6 +146,44 @@ def fetch_rows(db: str, since: str, limit: int, dsn: str | None) -> list[dict]:
     return json.loads(out.stdout.strip() or "[]")
 
 
+def backfill_titles(rows: list[dict], collection_id: str) -> int:
+    """Rewrite `documents.filename` for rows already indexed.
+
+    The provenance line is stored, never embedded — `index_text_record` puts
+    `title` in `documents.filename` and embeds only the body. So correcting it
+    is a pure UPDATE keyed on `external_id`: seconds, against the ~9 minutes a
+    `--full` re-index of the same 1,746 tickets costs, and the vectors are
+    bit-identical either way. Scoped to one collection so it cannot overwrite
+    another corpus that happens to share an external id.
+    """
+    pairs = [(f"ticket:{r['id']}", build_title(r)) for r in rows]
+    if not pairs:
+        return 0
+    updated = 0
+    with SyncSessionLocal() as s:
+        for i in range(0, len(pairs), 1000):
+            batch = pairs[i:i + 1000]
+            res = s.execute(
+                sql("""
+                    UPDATE documents AS d
+                       SET filename = v.filename
+                      FROM (SELECT unnest(CAST(:ext AS text[]))   AS external_id,
+                                   unnest(CAST(:fn  AS text[]))   AS filename) AS v
+                     WHERE d.external_id = v.external_id
+                       AND d.collection_id = :cid
+                       AND d.filename IS DISTINCT FROM v.filename
+                """),
+                {
+                    "ext": [e for e, _ in batch],
+                    "fn": [f for _, f in batch],
+                    "cid": collection_id,
+                },
+            )
+            updated += res.rowcount or 0
+        s.commit()
+    return updated
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--collection", required=True, help="collection id or slug")
@@ -117,6 +192,12 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=2000)
     ap.add_argument("--max-chars", type=int, default=6000)
     ap.add_argument("--full", action="store_true", help="ignore the watermark")
+    ap.add_argument(
+        "--backfill-titles",
+        action="store_true",
+        help="only rewrite the stored provenance line on already-indexed "
+             "rows; embeds nothing",
+    )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -140,7 +221,7 @@ def main() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     state_file = STATE_DIR / f"hodonest-{slug}.json"
     since = "1970-01-01T00:00:00"
-    if state_file.exists() and not args.full:
+    if state_file.exists() and not (args.full or args.backfill_titles):
         try:
             since = json.loads(state_file.read_text())["watermark"]
         except (ValueError, KeyError):
@@ -153,7 +234,15 @@ def main() -> int:
         return 0
     if args.dry_run:
         for r in rows[:5]:
-            print(f"  ticket:{r['id'][:8]}… #{r['num']} {r['subject'][:60]}")
+            print(f"  ticket:{r['id'][:8]}…  {build_title(r)[:110]}")
+        return 0
+
+    if args.backfill_titles:
+        # Metadata only: leaves chunks, vectors and the watermark alone, so it
+        # is safe to re-run and cannot change what retrieval returns.
+        n = backfill_titles(rows, collection_id)
+        print(f"backfill: {n} document(s) given a new provenance line "
+              f"(of {len(rows)} candidates); no embedding, no watermark change")
         return 0
 
     t0 = time.perf_counter()
@@ -161,7 +250,7 @@ def main() -> int:
     watermark = since
     for i, r in enumerate(rows, 1):
         external_id = f"ticket:{r['id']}"
-        title = f"#{r['num']} {r['subject']}"[:512]
+        title = build_title(r)
         body = clean(f"{r['subject']}\n\n{r['description']}", args.max_chars)
         if len(body) < 25:
             watermark = r["updated_at"]

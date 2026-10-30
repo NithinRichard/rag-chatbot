@@ -424,7 +424,7 @@ export function SearchPage() {
             >
               Enter searches · Shift+Enter adds a line · matches meaning, so it
               finds records that share no words with what you typed · at most
-              one result per task
+              one result per source record
             </p>
           </div>
 
@@ -491,7 +491,8 @@ export function SearchPage() {
               />
               <div className="min-w-0">
                 <p className="font-serif text-sm text-ink">
-                  No prior work matched — the index is saying it does not know.
+                  Nothing in this corpus matched — the index is saying it does
+                  not know.
                 </p>
                 <p className="mt-1.5 font-mono text-[11px] text-[var(--color-ink-muted)]">
                   Best of {result?.candidates} candidates scored{" "}
