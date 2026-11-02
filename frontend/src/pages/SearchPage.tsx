@@ -11,6 +11,7 @@ import {
 import { Link } from "react-router-dom";
 import {
   ArrowLeft,
+  Check,
   CornerDownLeft,
   Keyboard,
   Loader2,
@@ -18,13 +19,25 @@ import {
   Search as SearchIcon,
   SearchX,
   Sun,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  UserPlus,
+  Users,
 } from "lucide-react";
 import { Combobox, type ComboboxOption } from "../components/Combobox";
-import { useCollections, useSearchMutation } from "../lib/queries";
+import {
+  useAddMemberMutation,
+  useCollectionMembers,
+  useCollections,
+  useFeedbackMutation,
+  useRemoveMemberMutation,
+  useSearchMutation,
+} from "../lib/queries";
 import { useAuth } from "../lib/auth";
 import { useHotkeys, isMac } from "../hooks/useHotkeys";
 import { useTheme } from "../hooks/useTheme";
-import type { SearchMatch, SearchResult } from "../lib/api";
+import type { CollectionOut, SearchMatch, SearchResult } from "../lib/api";
 
 const LIMITS = [5, 10, 15, 20, 25];
 
@@ -74,14 +87,41 @@ export function SearchPage() {
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(5);
   const [includeNearMisses, setIncludeNearMisses] = useState(false);
+  // One hit per customer site. Default ON for the same reason `dedupe_by_group`
+  // is: this page's question is "has anyone else hit this", and on the ticket
+  // corpus one hospital holds 32% of the records, so without the cap it
+  // routinely answers with that hospital four times. Measured over 15 queries,
+  // the cap lifts distinct named sites in the top five by ~10% on tickets and
+  // ~9% on the work-log corpus, costs 0.0015 of mean similarity, and does not
+  // shorten the list. It is a checkbox and not a hidden default because the
+  // trade — a little score for a lot of spread — is the reader's to make.
+  const [oneHitPerSite, setOneHitPerSite] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showMembers, setShowMembers] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [result, setResult] = useState<SearchResult | null>(null);
   const [ranQuery, setRanQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // Verdicts recorded in this session, keyed by the record's external id, and
+  // only written once the server has confirmed. Showing a label as recorded
+  // optimistically would produce the one failure that matters here — a reader
+  // who believes they labelled something and did not.
+  const [verdicts, setVerdicts] = useState<
+    Record<string, "useful" | "not_useful">
+  >({});
+  const [verdictPending, setVerdictPending] = useState<string | null>(null);
+  const [labelCount, setLabelCount] = useState<number | null>(null);
+  const feedbackMut = useFeedbackMutation();
 
   const queryRef = useRef<HTMLTextAreaElement>(null);
   const resultsRef = useRef<HTMLOListElement>(null);
+  const accessBtnRef = useRef<HTMLButtonElement>(null);
+
+  /** Close the access panel and put focus back where it came from. */
+  const closeMembers = useCallback(() => {
+    setShowMembers(false);
+    accessBtnRef.current?.focus();
+  }, []);
 
   const metaLabel = isMac() ? "⌘" : "Ctrl";
 
@@ -105,7 +145,11 @@ export function SearchPage() {
       collections.map((c) => ({
         value: c.slug,
         label: c.name,
-        hint: `${c.slug} · ${c.document_count.toLocaleString()} records · floor ${c.min_similarity}`,
+        hint:
+          `${c.slug} · ${c.document_count.toLocaleString()} records · floor ${c.min_similarity}` +
+          // Say which corpora are someone else's. A reader who cannot find the
+          // sharing controls should be able to see why.
+          (c.role === "member" ? " · shared with you" : ""),
       })),
     [collections]
   );
@@ -132,6 +176,10 @@ export function SearchPage() {
       const near = overrides?.nearMisses ?? includeNearMisses;
       setError(null);
       setExpanded(new Set());
+      // Verdicts belong to a (question, record) pair, so a new question must
+      // not inherit the last one's marks — a row carrying a tick it never
+      // earned would stop the reader labelling it.
+      setVerdicts({});
       setRanQuery(q);
       searchMut.mutate(
         {
@@ -150,6 +198,11 @@ export function SearchPage() {
           // were a repeat, and collapsing them lifted distinct customers in
           // the top five from 3.43 to 3.93.
           dedupe_by_group: true,
+          // One hit per customer site when asked for. Distinct from the above:
+          // those are repeats of one task, these are different tickets that
+          // happen to share a hospital — real records, but they answer a
+          // question the reader did not ask.
+          max_per_site: oneHitPerSite ? 1 : null,
         },
         {
           onSuccess: (data) => setResult(data),
@@ -160,7 +213,7 @@ export function SearchPage() {
         }
       );
     },
-    [query, collection, limit, includeNearMisses, searchMut]
+    [query, collection, limit, includeNearMisses, oneHitPerSite, searchMut]
   );
 
   const onSubmit = (e: FormEvent) => {
@@ -242,6 +295,47 @@ export function SearchPage() {
   );
   useHotkeys(hotkeys);
 
+  const submitVerdict = useCallback(
+    (match: SearchMatch, rank: number, verdict: "useful" | "not_useful") => {
+      const id = match.external_id;
+      // A label has to point at a record the system of record can resolve.
+      // Without an external id there is nothing stable to attach it to, so the
+      // control is not offered on such rows rather than storing a doc id that
+      // a re-index could move.
+      if (!id || !collection || !ranQuery) return;
+      // Guard in code rather than by disabling the button. Disabling the
+      // element that currently has focus makes the browser blur it, which
+      // dumped a keyboard user back to the top of the document after every
+      // verdict — they then had to Tab all the way back to label the next row.
+      if (verdictPending) return;
+      setVerdictPending(id);
+      feedbackMut.mutate(
+        {
+          collection,
+          query: ranQuery,
+          external_id: id,
+          similarity: match.similarity,
+          verdict,
+          threshold: activeCollection?.min_similarity ?? null,
+          rank,
+          query_id: result?.query_id ?? null,
+        },
+        {
+          onSuccess: (data) => {
+            setVerdicts((prev) => ({ ...prev, [id]: verdict }));
+            setLabelCount(data.labels_for_collection);
+            setVerdictPending(null);
+          },
+          onError: (err) => {
+            setVerdictPending(null);
+            setError(err.message || "Could not record that verdict.");
+          },
+        }
+      );
+    },
+    [collection, ranQuery, activeCollection, result, verdictPending, feedbackMut]
+  );
+
   const toggleExpanded = (key: string) =>
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -274,7 +368,16 @@ export function SearchPage() {
             result.collapsed === 1 ? "" : "s"
           } of a task already shown, folded in`
         : "";
-    return `${matches.length} of ${result.candidates} candidates above floor ${result.threshold}${folded} · ${result.duration_ms} ms`;
+    // Counted separately from the repeats above, because they mean different
+    // things: a folded repeat added nothing, a capped site held a real record
+    // the reader is entitled to know was set aside.
+    const capped =
+      result.site_collapsed > 0
+        ? ` · ${result.site_collapsed} more from site${
+            result.site_collapsed === 1 ? "" : "s"
+          } already listed, set aside`
+        : "";
+    return `${matches.length} of ${result.candidates} candidates above floor ${result.threshold}${folded}${capped} · ${result.duration_ms} ms`;
   })();
 
   // The box can be edited after a search, which would otherwise leave rows on
@@ -307,6 +410,26 @@ export function SearchPage() {
           </div>
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {activeCollection?.role === "owner" && (
+            <button
+              type="button"
+              ref={accessBtnRef}
+              onClick={() => setShowMembers((s) => !s)}
+              aria-expanded={showMembers}
+              aria-controls="access-panel"
+              title="Who can read this corpus"
+              className="btn-ghost inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-[var(--color-border)] hover:border-ink transition-colors"
+              style={{ borderRadius: 2 }}
+            >
+              <Users size={13} strokeWidth={1.5} />
+              <span className="hidden sm:inline">
+                Access
+                {activeCollection.member_count
+                  ? ` · ${activeCollection.member_count}`
+                  : ""}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowShortcuts((s) => !s)}
@@ -337,6 +460,13 @@ export function SearchPage() {
       </header>
 
       <main className="px-6 md:px-10 py-8 max-w-4xl mx-auto">
+        {showMembers && activeCollection?.role === "owner" && (
+          <AccessPanel
+            collection={activeCollection}
+            onClose={closeMembers}
+          />
+        )}
+
         {showShortcuts && (
           <div
             id="shortcut-sheet"
@@ -453,6 +583,22 @@ export function SearchPage() {
                 ignore the floor (show near misses)
               </span>
             </label>
+
+            <label className="inline-flex items-center gap-2 font-mono text-[11px] text-[var(--color-ink-muted)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={oneHitPerSite}
+                onChange={(e) => setOneHitPerSite(e.target.checked)}
+                aria-describedby="site-cap-help"
+                className="size-3.5 accent-[var(--color-accent)]"
+              />
+              <span>one result per customer</span>
+            </label>
+            <span id="site-cap-help" className="sr-only">
+              Shows at most one ticket per customer site, so a single hospital
+              with many tickets cannot fill the list. Records with no site
+              recorded are never grouped together and are always shown.
+            </span>
           </div>
         </form>
 
@@ -548,9 +694,30 @@ export function SearchPage() {
                 onToggle={() =>
                   toggleExpanded(m.external_id ?? m.doc_id ?? `row-${i}`)
                 }
+                verdict={m.external_id ? verdicts[m.external_id] : undefined}
+                verdictPending={
+                  !!m.external_id && verdictPending === m.external_id
+                }
+                onVerdict={(v) => submitVerdict(m, i + 1, v)}
               />
             ))}
           </ol>
+        )}
+
+        {matches.length > 0 && (
+          <p className="mt-3 font-mono text-[10px] text-[var(--color-ink-muted)] leading-relaxed">
+            Marking a row useful or not calibrates the abstain floor. It is
+            needed because the score alone cannot separate the two: on this
+            corpus a hit worth acting on and an irrelevant one both land
+            between 0.70 and 0.81.
+            {labelCount !== null && (
+              <span className="text-ink">
+                {" "}
+                · {labelCount} verdict{labelCount === 1 ? "" : "s"} recorded for
+                this corpus
+              </span>
+            )}
+          </p>
         )}
 
         {!result && !busy && !error && (
@@ -595,18 +762,239 @@ export function SearchPage() {
   );
 }
 
+/**
+ * Who may read this corpus, and the control to add someone.
+ *
+ * An inline panel rather than a dialog on purpose: this is a list plus a form,
+ * it has no decision to confirm, and a modal would trap focus around something
+ * the reader may want to keep open while searching.
+ *
+ * Owner-only — the roster is not shown to members at all, not even its size.
+ */
+function AccessPanel({
+  collection,
+  onClose,
+}: {
+  collection: CollectionOut;
+  onClose: () => void;
+}) {
+  const { data: members = [], isLoading, error } = useCollectionMembers(
+    collection.id
+  );
+  const addMut = useAddMemberMutation(collection.id);
+  const removeMut = useRemoveMemberMutation(collection.id);
+  const [email, setEmail] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const emailRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  // Opening the panel moves focus into it, and Escape returns the reader to
+  // the control that opened it. Without both, a keyboard user who opens this
+  // has to Tab through the whole header to reach the one field inside.
+  useEffect(() => {
+    emailRef.current?.focus();
+  }, []);
+
+  const onPanelKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+    }
+  };
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const addr = email.trim();
+    if (!addr) return;
+    setNotice(null);
+    addMut.mutate(
+      { email: addr },
+      {
+        onSuccess: (m) => {
+          setEmail("");
+          // The grant exists either way; what differs is whether it can be
+          // used today. Saying so is the whole point — this deployment has no
+          // outbound mail, so nobody else is going to tell the owner.
+          setNotice(
+            m.account_status === "active"
+              ? `${m.email} can search this corpus now.`
+              : m.account_status === "unverified"
+                ? `${m.email} has an account but it is not verified, so search will still refuse it. The grant is stored and works the moment the account is verified.`
+                : `${m.email} has no account yet. The grant is stored and binds automatically when they register.`
+          );
+          emailRef.current?.focus();
+        },
+        onError: (err) => setNotice(err.message || "Could not add that person."),
+      }
+    );
+  };
+
+  const statusLabel = (s: string) =>
+    s === "active"
+      ? "can search"
+      : s === "unverified"
+        ? "account not verified — cannot search yet"
+        : "no account yet — grant binds on sign-up";
+
+  return (
+    <div
+      ref={panelRef}
+      id="access-panel"
+      onKeyDown={onPanelKeyDown}
+      className="card mb-6 p-4"
+    >
+      <div className="flex items-baseline justify-between gap-3">
+        <div className="min-w-0">
+          <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-[var(--color-ink-muted)]">
+            Read access · {collection.slug}
+          </p>
+          <p className="mt-1.5 font-serif text-xs text-[var(--color-ink-muted)] leading-relaxed max-w-xl">
+            People listed here can search this corpus and see each hit's
+            provenance. They cannot rename it, move records in or out, mint an
+            API key against it, or read the register of what everyone asked.
+            Revoking takes effect on their next search.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="btn-ghost font-mono text-[10px] px-2 py-1 border border-[var(--color-border)] hover:border-ink shrink-0"
+          style={{ borderRadius: 2 }}
+        >
+          close
+        </button>
+      </div>
+
+      <form onSubmit={submit} className="mt-4 flex flex-wrap items-end gap-2">
+        <div className="flex-1 min-w-56">
+          <label
+            htmlFor="invite-email"
+            className="block font-mono text-[10px] uppercase tracking-[0.18em] text-[var(--color-ink-muted)] mb-1.5"
+          >
+            Grant read access to
+          </label>
+          <input
+            id="invite-email"
+            ref={emailRef}
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="engineer@hodo.in"
+            className="w-full bg-[var(--color-bg)] border border-[var(--color-border)] focus:border-ink px-3 py-2 font-mono text-xs text-ink placeholder:text-[var(--color-ink-muted)] transition-colors"
+            style={{ borderRadius: 2 }}
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={addMut.isPending || !email.trim()}
+          className="btn-secondary"
+        >
+          {addMut.isPending ? (
+            <Loader2 size={13} strokeWidth={1.5} className="animate-spin" aria-hidden />
+          ) : (
+            <UserPlus size={13} strokeWidth={1.5} aria-hidden />
+          )}
+          <span>Grant</span>
+        </button>
+      </form>
+
+      {notice && (
+        <p
+          role="status"
+          aria-live="polite"
+          className="mt-2 font-mono text-[10px] text-ink leading-relaxed"
+        >
+          {notice}
+        </p>
+      )}
+
+      <div className="mt-4">
+        {isLoading && (
+          <p className="font-mono text-[10px] text-[var(--color-ink-muted)]">
+            loading…
+          </p>
+        )}
+        {error && (
+          <p className="font-mono text-[10px] text-[var(--color-danger)]">
+            {error.message}
+          </p>
+        )}
+        {!isLoading && !error && members.length === 0 && (
+          <p className="font-mono text-[10px] text-[var(--color-ink-muted)]">
+            Nobody else can read this corpus yet. You are its owner.
+          </p>
+        )}
+        {members.length > 0 && (
+          <ul className="grid gap-1.5">
+            {members.map((m) => (
+              <li
+                key={m.id}
+                className="flex items-center gap-3 border border-[var(--color-border-soft)] px-3 py-2"
+                style={{ borderRadius: 2 }}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block font-mono text-[11px] text-ink truncate">
+                    {m.email}
+                  </span>
+                  <span
+                    className={`block font-mono text-[10px] ${
+                      m.account_status === "active"
+                        ? "text-[var(--color-ink-muted)]"
+                        : "text-ink"
+                    }`}
+                  >
+                    {m.permission} · {statusLabel(m.account_status)}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotice(null);
+                    removeMut.mutate(
+                      { memberId: m.id },
+                      {
+                        onSuccess: () =>
+                          setNotice(`Read access revoked for ${m.email}.`),
+                        onError: (err) =>
+                          setNotice(err.message || "Could not revoke."),
+                      }
+                    );
+                  }}
+                  disabled={removeMut.isPending}
+                  aria-label={`Revoke read access for ${m.email}`}
+                  className="btn-ghost inline-flex items-center gap-1 px-2 py-1 border border-[var(--color-border)] hover:border-[var(--color-danger)] font-mono text-[10px] shrink-0 disabled:opacity-50"
+                  style={{ borderRadius: 2 }}
+                >
+                  <Trash2 size={11} strokeWidth={1.5} aria-hidden />
+                  <span>revoke</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ResultRow({
   match,
   rank,
   threshold,
   expanded,
   onToggle,
+  verdict,
+  verdictPending,
+  onVerdict,
 }: {
   match: SearchMatch;
   rank: number;
   threshold: number | null;
   expanded: boolean;
   onToggle: () => void;
+  verdict?: "useful" | "not_useful";
+  verdictPending: boolean;
+  onVerdict: (v: "useful" | "not_useful") => void;
 }) {
   const { project, title, person, date } = splitSource(match.source);
   const tone = scoreTone(match.similarity, threshold);
@@ -614,15 +1002,25 @@ function ResultRow({
   // their own slots. Say so — a suppressed record the reader cannot see is
   // worse than a crowded list, because they cannot tell it happened.
   const siblings = (match.group_size ?? 1) - 1;
+  // Same contract on the other axis: other records from this site that the
+  // per-site cap set aside in favour of this one.
+  const sameSite = (match.site_size ?? 1) - 1;
+  // A label must point at something the system of record can resolve. Without
+  // an external id there is nothing stable to attach one to, so the controls
+  // are withheld rather than storing a doc id a re-index could move.
+  const canLabel = !!match.external_id;
 
   return (
-    <li>
+    <li className="card p-4 hover:border-ink transition-colors">
+      {/* The expand control and the verdict controls are siblings, never
+          nested: a button inside a button is invalid markup and makes the
+          inner one unreachable by keyboard in several browsers. */}
       <button
         type="button"
         data-result-row
         onClick={onToggle}
         aria-expanded={expanded}
-        className="w-full text-left card p-4 hover:border-ink transition-colors"
+        className="w-full text-left"
       >
         <div className="flex items-baseline gap-3">
           <span
@@ -650,6 +1048,23 @@ function ResultRow({
                   task
                 </span>
               )}
+              {sameSite > 0 && (
+                <span className="text-ink">
+                  {" · + "}
+                  {sameSite} more from this site
+                </span>
+              )}
+              {/* `site_size` is set only when the cap was requested, so this
+                  says "the cap ran and skipped this row" — without it two rows
+                  showing the same project name while "one result per customer"
+                  is ticked looks like the cap is broken. It is not: that
+                  project is an intake bucket holding many customers, so it is
+                  deliberately never collapsed. */}
+              {match.site_size !== null && !match.site_key && (
+                <span className="text-[var(--color-ink-muted)]">
+                  {" · site not recorded — not capped"}
+                </span>
+              )}
             </span>
           </span>
           <CornerDownLeft
@@ -662,19 +1077,74 @@ function ResultRow({
           />
         </div>
 
-        {expanded && (
-          <div className="mt-3 pt-3 border-t border-[var(--color-border-soft)]">
-            <p className="font-serif text-xs leading-relaxed text-ink whitespace-pre-wrap">
-              {match.snippet?.trim() || "(no text stored for this record)"}
-            </p>
-            {match.external_id && (
-              <p className="mt-2 font-mono text-[10px] text-[var(--color-ink-muted)] break-all">
-                {match.external_id}
-              </p>
-            )}
-          </div>
-        )}
       </button>
+
+      {expanded && (
+        <div className="mt-3 pt-3 border-t border-[var(--color-border-soft)]">
+          <p className="font-serif text-xs leading-relaxed text-ink whitespace-pre-wrap">
+            {match.snippet?.trim() || "(no text stored for this record)"}
+          </p>
+          {match.external_id && (
+            <p className="mt-2 font-mono text-[10px] text-[var(--color-ink-muted)] break-all">
+              {match.external_id}
+            </p>
+          )}
+        </div>
+      )}
+
+      {canLabel && (
+        <div className="mt-3 pt-3 border-t border-[var(--color-border-soft)] flex items-center gap-2">
+          <span className="font-mono text-[10px] text-[var(--color-ink-muted)]">
+            was this useful?
+          </span>
+          {(
+            [
+              ["useful", ThumbsUp, "Mark result as useful"],
+              ["not_useful", ThumbsDown, "Mark result as not useful"],
+            ] as const
+          ).map(([v, Icon, label]) => {
+            const chosen = verdict === v;
+            return (
+              <button
+                key={v}
+                type="button"
+                onClick={() => onVerdict(v)}
+                // Not `disabled`: see submitVerdict. A disabled element is
+                // blurred by the browser, so disabling the button the reader
+                // just pressed would throw their focus to the top of the page.
+                aria-busy={verdictPending}
+                aria-pressed={chosen}
+                aria-label={`${label} — ${title}`}
+                className={`inline-flex items-center gap-1 px-2 py-1 border font-mono text-[10px] transition-colors ${
+                  verdictPending ? "opacity-60" : ""
+                } ${
+                  chosen
+                    ? "border-ink text-ink"
+                    : "border-[var(--color-border)] text-[var(--color-ink-muted)] hover:border-ink hover:text-ink"
+                }`}
+                style={{ borderRadius: 2 }}
+              >
+                {verdictPending ? (
+                  <Loader2 size={11} strokeWidth={1.5} className="animate-spin" aria-hidden />
+                ) : (
+                  <Icon size={11} strokeWidth={1.5} aria-hidden />
+                )}
+                <span>{v === "useful" ? "yes" : "no"}</span>
+                {chosen && <Check size={10} strokeWidth={2} aria-hidden />}
+              </button>
+            );
+          })}
+          {/* Announced rather than only coloured: a tick that is invisible to
+              a screen reader is a verdict the reader cannot confirm landed. */}
+          <span role="status" aria-live="polite" className="sr-only">
+            {verdict === "useful"
+              ? "Recorded as useful"
+              : verdict === "not_useful"
+                ? "Recorded as not useful"
+                : ""}
+          </span>
+        </div>
+      )}
     </li>
   );
 }

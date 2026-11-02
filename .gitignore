@@ -67,7 +67,12 @@ yarn-error.log*
 *.key
 
 # Local embedding-model cache (downloaded at runtime, ~65 MB) — never commit.
+# Two names because the pattern below was written before FASTEMBED_CACHE_PATH
+# was set, and it points at `backend/.fastembed` — so the original rule missed
+# the directory that actually exists and left 65 MB showing as untracked.
 .fastembed_cache/
+.fastembed/
+backend/.fastembed/
 backend/.cache/
 
 # Sync watermarks — local runtime state, not code

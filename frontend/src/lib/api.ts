@@ -828,6 +828,29 @@ export interface CollectionOut {
   created_at: string;
   document_count: number;
   chunk_count: number;
+  /**
+   * `owner` or `member`. A member may search the corpus and nothing else, so
+   * the owner-only controls are hidden rather than offered and then refused.
+   */
+  role: "owner" | "member";
+  /** Read grants on this corpus. null when the caller is a member. */
+  member_count: number | null;
+}
+
+/** One read grant on a collection. */
+export interface CollectionMember {
+  id: string;
+  email: string;
+  permission: string;
+  created_at: string;
+  /** Whether the invitation has been connected to an account yet. */
+  claimed: boolean;
+  /**
+   * What the invitee can do right now. `unverified` and `no_account` both mean
+   * the grant exists but is not yet usable — surfaced because this deployment
+   * has no outbound mail, so the owner is the only person who can unblock it.
+   */
+  account_status: "active" | "unverified" | "no_account";
 }
 
 export interface SearchMatch {
@@ -842,6 +865,13 @@ export interface SearchMatch {
    * same task were folded into this row rather than taking their own slots.
    */
   group_size: number | null;
+  /** The customer site this record came from. null when none was recorded. */
+  site_key: string | null;
+  /**
+   * How many retrieved records from this site this row stands for, itself
+   * included. Only set when `max_per_site` was requested.
+   */
+  site_size: number | null;
   source: string | null;
   page: number | null;
   similarity: number;
@@ -857,8 +887,12 @@ export interface SearchResult {
   candidates: number;
   /** Records withheld because a better sibling from the same task was shown. */
   collapsed: number;
+  /** Records withheld because their site had already supplied its allowance. */
+  site_collapsed: number;
   collection_id: string | null;
   duration_ms: number | null;
+  /** Audit-log id for this search, so a verdict can be attached to it. */
+  query_id: string | null;
 }
 
 export interface SearchBody {
@@ -874,6 +908,13 @@ export interface SearchBody {
    * because here the repeats displace other customers.
    */
   dedupe_by_group?: boolean;
+  /**
+   * Cap how many hits one customer site may supply. Off by default
+   * server-side. Not a coarser `dedupe_by_group`: records from one site are
+   * genuinely distinct, but one site holds ~32% of the ticket corpus, and
+   * "has anyone else hit this" is not answered by naming it five times.
+   */
+  max_per_site?: number | null;
 }
 
 export async function listCollections(token: string): Promise<CollectionOut[]> {
@@ -881,6 +922,87 @@ export async function listCollections(token: string): Promise<CollectionOut[]> {
     headers: authHeader(token),
   });
   return handle<CollectionOut[]>(res);
+}
+
+// ---------- Read sharing ----------
+
+export async function listCollectionMembers(
+  token: string,
+  collectionId: string
+): Promise<CollectionMember[]> {
+  const res = await fetch(`${API_BASE}/collections/${collectionId}/members`, {
+    headers: authHeader(token),
+  });
+  return handle<CollectionMember[]>(res);
+}
+
+/**
+ * Grant read access to an email address. The address need not have an account
+ * yet — the grant binds when it does. Idempotent, and also the repair path if
+ * they registered after the first invitation.
+ */
+export async function addCollectionMember(
+  token: string,
+  collectionId: string,
+  email: string
+): Promise<CollectionMember> {
+  const res = await fetch(`${API_BASE}/collections/${collectionId}/members`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify({ email, permission: "read" }),
+  });
+  return handle<CollectionMember>(res);
+}
+
+export async function removeCollectionMember(
+  token: string,
+  collectionId: string,
+  memberId: string
+): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/collections/${collectionId}/members/${memberId}`,
+    { method: "DELETE", headers: authHeader(token) }
+  );
+  if (!res.ok) await handle<unknown>(res);
+}
+
+// ---------- Retrieval feedback (labels for floor calibration) ----------
+
+export interface FeedbackBody {
+  collection: string;
+  query: string;
+  external_id: string;
+  similarity: number;
+  verdict: "useful" | "not_useful";
+  threshold?: number | null;
+  rank?: number | null;
+  query_id?: string | null;
+}
+
+export interface FeedbackResult {
+  external_id: string;
+  verdict: string;
+  labels_for_collection: number;
+}
+
+/**
+ * Record whether one returned hit was actually useful.
+ *
+ * This is what makes the abstain floor calibratable. Measured on the ticket
+ * corpus, a hit worth acting on and one that is plainly irrelevant sit in the
+ * same score band — so the floor cannot be chosen from the corpus, only from
+ * judgements about it.
+ */
+export async function sendFeedback(
+  token: string,
+  body: FeedbackBody
+): Promise<FeedbackResult> {
+  const res = await fetch(`${API_BASE}/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(token) },
+    body: JSON.stringify(body),
+  });
+  return handle<FeedbackResult>(res);
 }
 
 /**
@@ -900,6 +1022,7 @@ export async function searchCollection(
       limit: body.limit ?? 5,
       min_similarity: body.min_similarity ?? null,
       dedupe_by_group: body.dedupe_by_group ?? false,
+      max_per_site: body.max_per_site ?? null,
     }),
   });
   return handle<SearchResult>(res);

@@ -19,7 +19,7 @@ Usage:
     .venv/bin/python scripts/sync_hodonest.py --collection support-tickets --full
     .venv/bin/python scripts/sync_hodonest.py --collection support-tickets --dry-run
     .venv/bin/python scripts/sync_hodonest.py --collection support-tickets \
-        --backfill-titles      # rewrite the stored provenance line, embed nothing
+        --backfill-metadata    # rewrite stored provenance line + site_key, embed nothing
 
 Reaching the source database:
     * same host (this box) -> the default, `sudo -u postgres psql -d hodonest`,
@@ -123,6 +123,52 @@ def build_title(r: dict) -> str:
     return " · ".join([site, subject, who, day])[:512]
 
 
+# `project.name` values that are intake buckets, not customer sites.
+#
+# "Freshdesk Support" is the project the pre-HodoNest ticket history was
+# migrated into. It is 571 of 1,746 eligible tickets — 32.7% of the corpus —
+# and it is a bucket, not a hospital. Measured against the source on
+# 30 Oct 2026, counting distinct reporting contacts per project:
+#
+#     this bucket            571 tickets    99 distinct contacts
+#     largest real site      559 tickets     3 distinct contacts
+#     next largest site      102 tickets     1 distinct contact
+#
+# Ninety-nine contacts against one or three is what a mixed bucket looks like
+# next to a real site. Treating it as a site would let the per-site cap
+# collapse up to 99 different customers into a single slot — precisely the
+# failure the cap exists to prevent, and worse than the crowding it fixes.
+#
+# So it maps to NULL: never capped against another NULL, never grouped. The
+# real site is not recoverable either — `custom_fields_json` is empty on all
+# 571 rows, and the only hint is the occasional contact name that happens to
+# embed a place, which is far too unreliable to key ranking on.
+#
+# The upstream fix is to back-fill real projects onto these tickets in
+# HodoNest. Until then this is the honest handling.
+NON_SITE_PROJECTS = {"freshdesk support"}
+
+
+def build_site(r: dict) -> str | None:
+    """The customer site, stored as data rather than left inside the title.
+
+    `documents.site_key` is what lets retrieval cap how many slots one site may
+    take. It is the same `project.name` the provenance line already shows, but
+    a column the ingest fills deliberately rather than a display string a
+    reader has to parse — one subject containing the separator would otherwise
+    silently re-assign a ticket to a different site.
+
+    None when the source records no project, or records an intake bucket rather
+    than a site (see `NON_SITE_PROJECTS`). Such records are never capped
+    against each other: "unknown" is not a site, and collapsing them would
+    hide unrelated customers behind one row.
+    """
+    site = clean((r.get("site") or "").strip(), 160)
+    if not site or site.lower() in NON_SITE_PROJECTS:
+        return None
+    return site
+
+
 def fetch_rows(db: str, since: str, limit: int, dsn: str | None) -> list[dict]:
     stmt = QUERY % {"since": f"'{since}'", "limit": int(limit)}
     if dsn:
@@ -146,36 +192,46 @@ def fetch_rows(db: str, since: str, limit: int, dsn: str | None) -> list[dict]:
     return json.loads(out.stdout.strip() or "[]")
 
 
-def backfill_titles(rows: list[dict], collection_id: str) -> int:
-    """Rewrite `documents.filename` for rows already indexed.
+def backfill_metadata(rows: list[dict], collection_id: str) -> int:
+    """Rewrite the stored metadata — provenance line and site — in place.
 
-    The provenance line is stored, never embedded — `index_text_record` puts
-    `title` in `documents.filename` and embeds only the body. So correcting it
-    is a pure UPDATE keyed on `external_id`: seconds, against the ~9 minutes a
-    `--full` re-index of the same 1,746 tickets costs, and the vectors are
-    bit-identical either way. Scoped to one collection so it cannot overwrite
-    another corpus that happens to share an external id.
+    Neither field is embedded. `index_text_record` puts `title` in
+    `documents.filename` and `site_key` in its own column, and embeds only the
+    body. So correcting either is a pure UPDATE keyed on `external_id`:
+    seconds, against the ~9 minutes a `--full` re-index of the same 1,746
+    tickets costs, with the vectors bit-identical either way.
+
+    Both fields move together because they come from the same source row and
+    splitting them would mean two passes over the same 1,746 tickets to fix
+    one inconsistency. Scoped to one collection so it cannot overwrite another
+    corpus that happens to share an external id.
     """
-    pairs = [(f"ticket:{r['id']}", build_title(r)) for r in rows]
-    if not pairs:
+    triples = [
+        (f"ticket:{r['id']}", build_title(r), build_site(r)) for r in rows
+    ]
+    if not triples:
         return 0
     updated = 0
     with SyncSessionLocal() as s:
-        for i in range(0, len(pairs), 1000):
-            batch = pairs[i:i + 1000]
+        for i in range(0, len(triples), 1000):
+            batch = triples[i:i + 1000]
             res = s.execute(
                 sql("""
                     UPDATE documents AS d
-                       SET filename = v.filename
+                       SET filename = v.filename,
+                           site_key = v.site_key
                       FROM (SELECT unnest(CAST(:ext AS text[]))   AS external_id,
-                                   unnest(CAST(:fn  AS text[]))   AS filename) AS v
+                                   unnest(CAST(:fn  AS text[]))   AS filename,
+                                   unnest(CAST(:sk  AS text[]))   AS site_key) AS v
                      WHERE d.external_id = v.external_id
                        AND d.collection_id = :cid
-                       AND d.filename IS DISTINCT FROM v.filename
+                       AND (d.filename IS DISTINCT FROM v.filename
+                            OR d.site_key IS DISTINCT FROM v.site_key)
                 """),
                 {
-                    "ext": [e for e, _ in batch],
-                    "fn": [f for _, f in batch],
+                    "ext": [e for e, _, _ in batch],
+                    "fn": [f for _, f, _ in batch],
+                    "sk": [s_ for _, _, s_ in batch],
                     "cid": collection_id,
                 },
             )
@@ -193,10 +249,12 @@ def main() -> int:
     ap.add_argument("--max-chars", type=int, default=6000)
     ap.add_argument("--full", action="store_true", help="ignore the watermark")
     ap.add_argument(
-        "--backfill-titles",
+        "--backfill-metadata",
+        "--backfill-titles",  # original name, kept so documented runs still work
+        dest="backfill_metadata",
         action="store_true",
-        help="only rewrite the stored provenance line on already-indexed "
-             "rows; embeds nothing",
+        help="only rewrite stored metadata (provenance line + site_key) on "
+             "already-indexed rows; embeds nothing",
     )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -221,7 +279,7 @@ def main() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     state_file = STATE_DIR / f"hodonest-{slug}.json"
     since = "1970-01-01T00:00:00"
-    if state_file.exists() and not (args.full or args.backfill_titles):
+    if state_file.exists() and not (args.full or args.backfill_metadata):
         try:
             since = json.loads(state_file.read_text())["watermark"]
         except (ValueError, KeyError):
@@ -237,12 +295,15 @@ def main() -> int:
             print(f"  ticket:{r['id'][:8]}…  {build_title(r)[:110]}")
         return 0
 
-    if args.backfill_titles:
+    if args.backfill_metadata:
         # Metadata only: leaves chunks, vectors and the watermark alone, so it
-        # is safe to re-run and cannot change what retrieval returns.
-        n = backfill_titles(rows, collection_id)
-        print(f"backfill: {n} document(s) given a new provenance line "
-              f"(of {len(rows)} candidates); no embedding, no watermark change")
+        # is safe to re-run. It *can* change what retrieval returns, but only
+        # via `max_per_site` — a corrected site_key changes which site a hit
+        # counts against, never its score or whether it clears the floor.
+        n = backfill_metadata(rows, collection_id)
+        print(f"backfill: {n} document(s) given new metadata "
+              f"(provenance line + site_key, of {len(rows)} candidates); "
+              f"no embedding, no watermark change")
         return 0
 
     t0 = time.perf_counter()
@@ -263,6 +324,7 @@ def main() -> int:
                 collection_id=collection_id,
                 doc_id=hashlib.sha256(external_id.encode()).hexdigest()[:32],
                 external_id=external_id,
+                site_key=build_site(r),
             )
             chunks += res.chunks
             indexed += 1

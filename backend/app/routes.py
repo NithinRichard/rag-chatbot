@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -33,7 +34,7 @@ from .auth import (
     get_current_user_or_api_key,
     get_current_verified_user_or_api_key,
 )
-from . import query_log
+from . import access, query_log
 from .db import AsyncSessionLocal, get_async_session
 from .indexing_queue import enqueue_document_indexing, enqueue_intelligence_retry
 from .models_db import (
@@ -89,6 +90,8 @@ from .schemas import (
     DocumentIntelligencePayload,
     DocumentOut,
     DocumentUpdate,
+    FeedbackOut,
+    FeedbackRequest,
     MessageOut,
     SearchMatch,
     SearchRequest,
@@ -1755,39 +1758,52 @@ def _derive_title(question: str) -> str:
 # ---------- Search endpoint (retrieval only) ---------------------------------
 
 
-async def _resolve_scope_collection(
+async def _resolve_scope(
     session: AsyncSession,
     user: User,
     scope_collection_id: str | None,
     requested: str | None,
-) -> str | None:
-    """Decide which collection a request may read.
+) -> tuple[str | None, float | None]:
+    """Decide which collection a request may read, and at what floor.
+
+    Returns `(collection_id, min_similarity)` from **one** query. These used to
+    be two sequential round-trips — resolve the slug, then fetch the threshold
+    for the id you just resolved — and the second one already had the row in
+    hand.
 
     A collection-bound API key cannot widen its own scope, so `requested` is
-    ignored outright when the key is bound — that is the whole value of the
-    binding. An unbound caller may name a collection it owns, by id or slug.
+    ignored outright when the key is bound; that is the whole value of the
+    binding. An unbound caller may name any collection it may *read*, which
+    since `access.py` means one it owns or one shared with it.
+
+    A collection the caller cannot read is a 404, identical to one that does
+    not exist — a distinct "exists but not yours" would make the slug
+    namespace an enumeration oracle.
     """
     if scope_collection_id is not None:
-        return scope_collection_id
-    if not requested:
-        return None
-    row = (
-        await session.execute(
-            select(Collection).where(
-                Collection.owner_user_id == user.id,
-                (Collection.id == requested) | (Collection.slug == requested),
+        # The key's binding already names the id, so only the floor is
+        # outstanding.
+        floor = (
+            await session.execute(
+                select(Collection.min_similarity).where(
+                    Collection.id == scope_collection_id
+                )
             )
-        )
-    ).scalar_one_or_none()
+        ).scalar_one_or_none()
+        return scope_collection_id, floor
+    if not requested:
+        return None, None
+    row = await access.resolve_readable(session, user, requested)
     if row is None:
         raise HTTPException(status_code=404, detail="Collection not found")
-    return row.id
+    return row.id, row.min_similarity
 
 
 @router.post("/search", response_model=SearchResponse)
 async def search(
     payload: SearchRequest,
     request: Request,
+    background: BackgroundTasks,
     user: User = Depends(get_current_verified_user_or_api_key),
     scope_collection_id: str | None = Depends(api_key_collection_id),
     session: AsyncSession = Depends(get_async_session),
@@ -1814,7 +1830,7 @@ async def search(
     increment_request_count(user)
     await session.commit()
 
-    collection_id = await _resolve_scope_collection(
+    collection_id, collection_floor = await _resolve_scope(
         session, user, scope_collection_id, payload.collection
     )
 
@@ -1834,7 +1850,7 @@ async def search(
     min_similarity = (
         payload.min_similarity
         if payload.min_similarity is not None
-        else await _collection_min_similarity(session, collection_id)
+        else collection_floor
     )
 
     started_at = time.perf_counter()
@@ -1847,12 +1863,26 @@ async def search(
             payload.limit,
             min_similarity,
             payload.dedupe_by_group,
+            payload.max_per_site,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     duration_ms = int((time.perf_counter() - started_at) * 1000)
 
-    await query_log.record(
+    # The audit row is written *after* the response is sent. It is an audit
+    # trail and a gap register, not part of the answer — and awaiting it here
+    # charged the caller for a second Postgres connection, an INSERT and a
+    # commit before they saw a single result. Its id is minted now so the
+    # response can carry it, which is what lets a reader attach a verdict to
+    # this exact search (`POST /api/feedback`).
+    #
+    # `query_log.record_blocking` already swallows its own exceptions, so a
+    # failed log write cannot surface here either — and now it cannot delay
+    # anything either.
+    query_id = uuid.uuid4().hex
+    background.add_task(
+        query_log.record_blocking,
+        row_id=query_id,
         endpoint="search",
         query=query,
         collection_id=collection_id,
@@ -1875,8 +1905,78 @@ async def search(
         below_threshold=result["below_threshold"],
         candidates=result["candidates"],
         collapsed=result.get("collapsed", 0),
+        site_collapsed=result.get("site_collapsed", 0),
         collection_id=collection_id,
         duration_ms=duration_ms,
+        query_id=query_id,
+    )
+
+
+@router.post("/feedback", response_model=FeedbackOut, status_code=201)
+async def record_feedback(
+    payload: FeedbackRequest,
+    user: User = Depends(get_current_verified_user_or_api_key),
+    scope_collection_id: str | None = Depends(api_key_collection_id),
+    session: AsyncSession = Depends(get_async_session),
+) -> FeedbackOut:
+    """Record whether one returned hit was actually useful.
+
+    This exists because the abstain floor is not doing the job it was given.
+    Measured on the ticket corpus, 30 Oct 2026: a hit a reader would act on
+    and a hit that is plainly irrelevant occupy the *same* band, 0.703–0.810,
+    median 0.726 — two examples a hundredth apart, one right and one useless.
+    No amount of re-reading the corpus fixes that, because "useful to the
+    person who asked" is not a property of the corpus. It is a judgement, and
+    judgements have to be collected before a floor can be chosen on evidence
+    rather than by eye.
+
+    One vote per person per (question, record); re-voting replaces. Two people
+    disagreeing is signal worth keeping, one person clicking twice is not.
+
+    Writing a label requires only *read* access to the collection — a member
+    of the pilot is exactly who should be labelling, and requiring ownership
+    would mean the only labels ever collected came from the one account that
+    owns everything.
+    """
+    # Scope is authorised the same way search is, so a label cannot be written
+    # against a corpus the caller cannot read — otherwise the external_id
+    # field would let someone probe for records in collections they have no
+    # access to by watching which writes succeed.
+    collection_id, _ = await _resolve_scope(
+        session, user, scope_collection_id, payload.collection
+    )
+    if collection_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Feedback must name a collection.",
+        )
+
+    try:
+        await asyncio.to_thread(
+            query_log.record_feedback_blocking,
+            collection_id=collection_id,
+            query=payload.query,
+            external_id=payload.external_id,
+            similarity=payload.similarity,
+            verdict=payload.verdict,
+            user_id=user.id,
+            threshold=payload.threshold,
+            rank=payload.rank,
+            query_id=payload.query_id,
+        )
+    except Exception as e:
+        # Unlike the audit log, this failure must be visible: the click did
+        # nothing, and a reader told otherwise would never find out.
+        logger.exception("feedback write failed for collection %s", collection_id)
+        raise HTTPException(
+            status_code=500, detail="Could not record that verdict."
+        ) from e
+
+    total = await asyncio.to_thread(query_log.feedback_count, collection_id)
+    return FeedbackOut(
+        external_id=payload.external_id,
+        verdict=payload.verdict,
+        labels_for_collection=total,
     )
 
 

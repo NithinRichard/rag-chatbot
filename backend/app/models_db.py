@@ -50,20 +50,46 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
         nullable=False,
     )
 
+    # `lazy="noload"` on all three, and the reason is worth stating because the
+    # obvious-looking `selectin` was costing a second on every request.
+    #
+    # Every authenticated endpoint resolves a `User` through its auth
+    # dependency. With `lazy="selectin"` that load also fetched the owner's
+    # entire document list and built an ORM object per row — 8,487 of them on
+    # this deployment. Measured 30 Oct 2026:
+    #
+    #     load User with selectin relationships   897–1068 ms
+    #     load User with the relationships off        2–3 ms
+    #
+    # That was ~70% of a 1.4 s search, spent on collections no handler ever
+    # reads: nothing in this codebase touches `user.documents`,
+    # `user.api_keys` or `user.billing_payments`. Document and key listings
+    # query their own tables with a WHERE and a LIMIT, which is correct.
+    #
+    # The relationships stay declared because `Document.owner` / `ApiKey.owner`
+    # back-populate them. `noload` rather than the default `select` is
+    # deliberate: a deferred load would raise `MissingGreenlet` the first time
+    # anything touched it from async code, including the ORM's delete cascade.
+    #
+    # Deleting a user still removes its rows — `documents.user_id`,
+    # `api_keys.user_id` and `billing_payments.user_id` are all
+    # `ON DELETE CASCADE` in Postgres (verified against
+    # `information_schema.referential_constraints`), so the database performs
+    # the cascade in one statement rather than the ORM issuing 8,487 DELETEs.
     documents: Mapped[list["Document"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="noload",
     )
     api_keys: Mapped[list["ApiKey"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="noload",
     )
     billing_payments: Mapped[list["BillingPayment"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="noload",
     )
 
 
@@ -94,6 +120,58 @@ class Collection(Base):
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+    )
+
+
+class CollectionMember(Base):
+    """A read grant on one collection, for one person.
+
+    Collections are owned, and ownership is what permits writing. This table is
+    the only thing that permits *reading* a collection you do not own, and it
+    grants nothing else: a member may search the corpus and see each hit's
+    provenance, and may not rename it, move documents into or out of it, mint a
+    key against it, or read its gap register.
+
+    `user_id` is NULL until the invited address has an account — an invitation
+    is addressed to an email, which may not have registered yet. It is filled
+    in by `claim_pending_invitations()` the next time that address lists its
+    collections, so an owner can grant access before the person signs up
+    rather than having to wait for them.
+    """
+
+    __tablename__ = "collection_members"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    collection_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("collections.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+    invited_email: Mapped[str] = mapped_column(String(320), nullable=False)
+    # Only 'read' is accepted today. The column exists so that a future write
+    # grant is a new value rather than a new table, and so that the
+    # read-only-ness of present grants is recorded rather than implied.
+    permission: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="read"
+    )
+    invited_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
 
@@ -169,6 +247,19 @@ class Document(Base):
     # and is never collapsed against another row.
     group_key: Mapped[str | None] = mapped_column(
         String(128), index=True, nullable=True
+    )
+    # Which customer site this record came from (a hospital or lab name as the
+    # system of record spells it). Orthogonal to
+    # `group_key`: that collapses records which are the same thing upstream,
+    # this one caps how many slots a single site may occupy. The distinction
+    # matters because the skew is real and legitimate — one site supplies a
+    # third of the ticket corpus, and its tickets are genuinely separate, so
+    # `group_key` correctly refuses to touch them even as four of five slots
+    # name the same hospital. NULL — browser uploads, the demo corpus, and
+    # records whose source does not record a site — is never grouped with
+    # another NULL: "unknown" is not a site.
+    site_key: Mapped[str | None] = mapped_column(
+        String(160), index=True, nullable=True
     )
     chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ready")

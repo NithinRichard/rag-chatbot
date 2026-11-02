@@ -8,6 +8,12 @@ even if the key's owner has other documents.
 All routes here are browser-session only (`current_active_user`): managing
 collections and minting keys is an owner action, not something a bound
 service key may do for itself.
+
+Reading and writing are separate privileges (see `access.py`). The listing
+includes collections shared *with* the caller; every mutation — rename,
+document moves, the gap register, the member roster's write routes — stays
+owner-only, so granting five engineers read access cannot accidentally grant
+five people the ability to re-point a corpus.
 """
 
 from __future__ import annotations
@@ -21,13 +27,15 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import query_log
+from . import access, query_log
 from .auth import current_active_user
 from .db import get_async_session
-from .models_db import Collection, Document, User
+from .models_db import Collection, CollectionMember, Document, User
 from .schemas import (
     CollectionAssign,
     CollectionCreate,
+    CollectionMemberCreate,
+    CollectionMemberOut,
     CollectionOut,
     CollectionUpdate,
     GapOut,
@@ -55,7 +63,22 @@ async def _counts(session: AsyncSession, collection_id: str) -> tuple[int, int]:
     return int(docs or 0), int(chunks or 0)
 
 
-async def _out(session: AsyncSession, row: Collection) -> CollectionOut:
+async def _member_count(session: AsyncSession, collection_id: str) -> int:
+    return int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(CollectionMember)
+                .where(CollectionMember.collection_id == collection_id)
+            )
+        ).scalar_one()
+        or 0
+    )
+
+
+async def _out(
+    session: AsyncSession, row: Collection, role: str = "owner"
+) -> CollectionOut:
     docs, chunks = await _counts(session, row.id)
     return CollectionOut(
         id=row.id,
@@ -66,23 +89,19 @@ async def _out(session: AsyncSession, row: Collection) -> CollectionOut:
         created_at=row.created_at,
         document_count=docs,
         chunk_count=chunks,
+        role=role,
+        # Who else can read a corpus is the owner's business, so a member is
+        # told nothing about the roster — not even its size.
+        member_count=(await _member_count(session, row.id))
+        if role == "owner"
+        else None,
     )
 
 
 async def _owned(
     session: AsyncSession, collection_id: str, user: User
 ) -> Collection:
-    row = (
-        await session.execute(
-            select(Collection).where(
-                Collection.id == collection_id,
-                Collection.owner_user_id == user.id,
-            )
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Collection not found")
-    return row
+    return await access.require_owned(session, collection_id, user)
 
 
 @router.get("/collections", response_model=list[CollectionOut])
@@ -90,14 +109,16 @@ async def list_collections(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[CollectionOut]:
-    rows = (
-        await session.execute(
-            select(Collection)
-            .where(Collection.owner_user_id == user.id)
-            .order_by(Collection.created_at.desc())
-        )
-    ).scalars().all()
-    return [await _out(session, r) for r in rows]
+    """Every corpus this account may read — owned, and shared with it.
+
+    The claim pass runs here because this is the first call the search page
+    makes, so an invitee's first page load binds any invitation addressed to
+    their email. It is one UPDATE against a partial index over unclaimed rows,
+    so the common case — nothing pending — costs an index probe.
+    """
+    await access.claim_pending_invitations(session, user)
+    rows = await access.readable_collections(session, user)
+    return [await _out(session, r, role) for r, role in rows]
 
 
 @router.post("/collections", response_model=CollectionOut, status_code=201)
@@ -133,7 +154,11 @@ async def get_collection(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> CollectionOut:
-    return await _out(session, await _owned(session, collection_id, user))
+    # Readable, not owned: a member needs this to render the corpus header
+    # (record count, abstain floor) on a corpus shared with them.
+    row = await access.require_readable(session, collection_id, user)
+    role = "owner" if row.owner_user_id == user.id else "member"
+    return await _out(session, row, role)
 
 
 @router.patch("/collections/{collection_id}", response_model=CollectionOut)
@@ -205,6 +230,131 @@ async def add_document_to_collection(
         "document %s added to collection %s by user %s", doc.id, row.slug, user.id
     )
     return await _out(session, row)
+
+
+async def _member_out(
+    session: AsyncSession, row: CollectionMember
+) -> CollectionMemberOut:
+    """One roster entry, with what the invitee can actually do right now.
+
+    The account lookup is per row rather than one join, because the roster is a
+    handful of people per corpus and the alternative — carrying a join through
+    every write route's response — buys nothing at this size and makes the
+    status harder to keep honest.
+    """
+    invitee = (
+        await session.execute(
+            select(User).where(func.lower(User.email) == row.invited_email)
+        )
+    ).scalar_one_or_none()
+    if invitee is None:
+        status = "no_account"
+    elif not invitee.is_verified:
+        status = "unverified"
+    else:
+        status = "active"
+    return CollectionMemberOut(
+        id=row.id,
+        email=row.invited_email,
+        permission=row.permission,
+        created_at=row.created_at,
+        claimed=row.user_id is not None,
+        account_status=status,
+    )
+
+
+@router.get(
+    "/collections/{collection_id}/members",
+    response_model=list[CollectionMemberOut],
+)
+async def list_members(
+    collection_id: str,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> list[CollectionMemberOut]:
+    """Who may read this collection. Owner-only."""
+    row = await _owned(session, collection_id, user)
+    members = (
+        await session.execute(
+            select(CollectionMember)
+            .where(CollectionMember.collection_id == row.id)
+            .order_by(CollectionMember.created_at.asc())
+        )
+    ).scalars().all()
+    return [await _member_out(session, m) for m in members]
+
+
+@router.post(
+    "/collections/{collection_id}/members",
+    response_model=CollectionMemberOut,
+    status_code=201,
+)
+async def add_member(
+    collection_id: str,
+    payload: CollectionMemberCreate,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> CollectionMemberOut:
+    """Grant read access on this collection to an email address. Owner-only.
+
+    The address need not have an account yet — the grant is stored against it
+    and binds the next time that address lists its collections. The response's
+    `account_status` says whether the grant is usable today, because on a
+    deployment with no outbound mail nobody is going to be told otherwise.
+
+    Re-inviting an address is idempotent, and is also the repair path: if they
+    registered after the first invitation, this binds it.
+    """
+    row = await _owned(session, collection_id, user)
+    member, status = await access.grant_read(
+        session, row, payload.email, user, payload.permission
+    )
+    logger.info(
+        "collection %s: read granted to %s by %s (account: %s)",
+        row.slug,
+        member.invited_email,
+        user.id,
+        status,
+    )
+    out = await _member_out(session, member)
+    return out
+
+
+@router.delete(
+    "/collections/{collection_id}/members/{member_id}",
+    status_code=204,
+    response_class=Response,
+)
+async def remove_member(
+    collection_id: str,
+    member_id: str,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> Response:
+    """Revoke a read grant. Owner-only.
+
+    Revocation takes effect on the next request: access is evaluated per call
+    against this table, never cached in the session, so there is no window in
+    which a revoked member keeps reading until their token expires.
+    """
+    row = await _owned(session, collection_id, user)
+    member = (
+        await session.execute(
+            select(CollectionMember).where(
+                CollectionMember.id == member_id,
+                CollectionMember.collection_id == row.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if member is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    email = member.invited_email
+    await session.delete(member)
+    await session.commit()
+    logger.info(
+        "collection %s: read revoked from %s by %s", row.slug, email, user.id
+    )
+    return Response(status_code=204)
 
 
 @router.get("/collections/{collection_id}/gaps", response_model=list[GapOut])

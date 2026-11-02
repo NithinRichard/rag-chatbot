@@ -170,6 +170,13 @@ class SearchRequest(BaseModel):
     # detection wants every near-identical record back — collapsing them
     # would delete its answer. A caller listing prior work wants the opposite.
     dedupe_by_group: bool = False
+    # Cap how many hits one customer site (`documents.site_key`) may supply.
+    # None == no cap, which keeps every existing caller's results identical.
+    # This is not a coarser `dedupe_by_group`: records from one site are
+    # genuinely distinct, so merging them would be wrong — but one site holds
+    # ~32% of the ticket corpus, and "has anyone else hit this" is not
+    # answered by naming the same hospital five times.
+    max_per_site: int | None = Field(default=None, ge=1, le=25)
 
 
 class SearchMatch(BaseModel):
@@ -184,6 +191,11 @@ class SearchMatch(BaseModel):
     # only when `dedupe_by_group` was requested; > 1 means siblings were
     # suppressed and the caller can offer them rather than drop them silently.
     group_size: int | None = None
+    # The customer site this record came from, when the sync recorded one.
+    site_key: str | None = None
+    # How many retrieved records from this site this hit stands for, itself
+    # included. Set only when `max_per_site` was requested.
+    site_size: int | None = None
     source: str | None = None
     page: int | None = None
     similarity: float
@@ -206,8 +218,54 @@ class SearchResponse(BaseModel):
     # Records withheld because a better-scoring sibling from the same upstream
     # parent was already returned. Always 0 unless `dedupe_by_group` was set.
     collapsed: int = 0
+    # Records withheld because their site had already supplied its allowance.
+    # Always 0 unless `max_per_site` was set. Separate from `collapsed`: a
+    # folded repeat adds nothing a reader wanted, a capped site does.
+    site_collapsed: int = 0
     collection_id: str | None = None
     duration_ms: int | None = None
+    # The audit-log id for this search. Returned so a caller can attach a
+    # verdict to the exact search that produced a hit (`POST /api/feedback`).
+    # Nullable because the log write is fire-and-forget and must never be a
+    # precondition for answering.
+    query_id: str | None = None
+
+
+# ---------- Retrieval feedback (labels for floor calibration) ----------
+
+class FeedbackRequest(BaseModel):
+    """Record whether one returned hit was actually useful.
+
+    The floor exists to separate useful hits from useless ones, and measured on
+    30 Oct 2026 it does not: on the ticket corpus both sit in 0.703–0.810.
+    Fixing that needs labels, because "useful to the person who asked" is not a
+    property of the corpus — it is a judgement. This is where one is recorded.
+    """
+
+    # Collection id or slug — must be one the caller may read.
+    collection: str = Field(..., min_length=1, max_length=80)
+    # The question as asked. Hashed the same way the query log hashes it, so
+    # the same question asked twice accumulates evidence on one pair.
+    query: str = Field(..., min_length=1, max_length=8000)
+    # The judged record's key in the system of record.
+    external_id: str = Field(..., min_length=1, max_length=120)
+    # The score the record had when it was judged. Stored on the row rather
+    # than looked up later: re-indexing moves scores, and a label that drifted
+    # onto a different number would corrupt the calibration silently.
+    similarity: float = Field(..., ge=0.0, le=1.0)
+    verdict: str = Field(..., pattern="^(useful|not_useful)$")
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    rank: int | None = Field(default=None, ge=1, le=100)
+    query_id: str | None = Field(default=None, max_length=32)
+
+
+class FeedbackOut(BaseModel):
+    external_id: str
+    verdict: str
+    # Labels recorded against this collection so far, by anyone. Surfaced so
+    # the page can say how far the calibration set is from being usable
+    # instead of implying one vote settled anything.
+    labels_for_collection: int = 0
 
 
 # ---------- Public demo (fixed synthetic corpus, no credentials) ----------
@@ -431,6 +489,41 @@ class CollectionOut(BaseModel):
     created_at: datetime
     document_count: int = 0
     chunk_count: int = 0
+    # 'owner' or 'member'. A member may search the corpus and nothing else, so
+    # the picker can say which corpora are shared with the signed-in person and
+    # the UI can hide the owner-only controls rather than offer a 404.
+    role: str = "owner"
+    # Read grants on this collection, pending ones included. Owner-only;
+    # None when the caller is a member, because who else can read a corpus is
+    # the owner's business.
+    member_count: int | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class CollectionMemberCreate(BaseModel):
+    """Grant read access on a collection to an email address."""
+
+    email: str = Field(..., min_length=3, max_length=320)
+    permission: str = Field(default="read", pattern="^(read)$")
+
+
+class CollectionMemberOut(BaseModel):
+    id: str
+    email: str
+    permission: str
+    created_at: datetime
+    # Whether the invitation has been connected to an account yet.
+    claimed: bool = False
+    # What the invitee can actually do right now, one of:
+    #   active      verified account — they can search
+    #   unverified  account exists but cannot pass the search endpoint's
+    #               verification check, so the grant is not yet usable
+    #   no_account  nobody has registered that address
+    # Surfaced rather than inferred: on a deployment with no outbound mail the
+    # owner is the only person who can unblock the last two, and a grant that
+    # silently cannot be used looks exactly like a working one.
+    account_status: str = "no_account"
 
     model_config = {"from_attributes": True}
 

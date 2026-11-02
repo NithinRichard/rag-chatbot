@@ -805,6 +805,7 @@ def index_text_record(
     doc_id: str | None = None,
     external_id: str | None = None,
     group_key: str | None = None,
+    site_key: str | None = None,
 ) -> ProcessedPDF:
     """Index a plain-text record — no PDF, no file on disk.
 
@@ -822,6 +823,11 @@ def index_text_record(
     the sync knows of one. It changes nothing about indexing; it is what lets
     a later search return one hit per parent instead of five fragments of the
     same one. Leave it None when the records are genuinely independent.
+
+    `site_key` names the customer site the record came from. It is not a
+    coarser `group_key`: records sharing a site are genuinely distinct and are
+    never merged. It exists so a caller can cap how many slots one site may
+    occupy, on a corpus where one site supplies a third of the rows.
     """
     body = _clean_extracted_text(text_body or "")
     if not body.strip():
@@ -842,18 +848,19 @@ def index_text_record(
             text("""
                 INSERT INTO documents
                     (id, user_id, collection_id, filename, external_id,
-                     group_key, chunks,
+                     group_key, site_key, chunks,
                      status, page_count, char_count, indexed_chunks,
                      total_chunks, intelligence_status, created_at)
                 VALUES
                     (:id, :user_id, :collection_id, :filename, :external_id,
-                     :group_key,
+                     :group_key, :site_key,
                      :n, 'ready', 1, :chars, :n, :n, 'skipped', NOW())
                 ON CONFLICT (id) DO UPDATE SET
                     filename = EXCLUDED.filename,
                     collection_id = EXCLUDED.collection_id,
                     external_id = EXCLUDED.external_id,
                     group_key = EXCLUDED.group_key,
+                    site_key = EXCLUDED.site_key,
                     chunks = EXCLUDED.chunks,
                     status = 'ready',
                     char_count = EXCLUDED.char_count,
@@ -867,6 +874,7 @@ def index_text_record(
                 "filename": title[:512],
                 "external_id": (external_id or None) and external_id[:255],
                 "group_key": (group_key or None) and group_key[:128],
+                "site_key": (site_key or None) and site_key[:160],
                 "n": len(pieces),
                 "chars": len(body),
             },
@@ -890,6 +898,26 @@ def index_text_record(
     )
 
 
+def _overfetch_factor(dedupe_by_group: bool, max_per_site: int | None) -> int:
+    """How many candidate chunks to pull per requested result.
+
+    Each collapse step throws rows away after retrieval, so the pool has to be
+    deep enough that `limit` rows survive it. The factors are deliberately
+    coarse — they trade a wider index scan (measured at 167 ms for 40
+    candidates, so a few milliseconds per extra multiple) against returning
+    short, which is the worse failure because a reader cannot tell the
+    difference between "nothing else matched" and "we over-collapsed".
+    """
+    factor = 4  # several chunks per record, before any collapsing
+    if dedupe_by_group:
+        factor = 8
+    if max_per_site is not None:
+        # The per-site cap bites hardest exactly where the corpus is skewed,
+        # so it needs the deepest pool of the three.
+        factor = 16 if dedupe_by_group else 12
+    return factor
+
+
 def search_chunks(
     query: str,
     user_id: str | None = None,
@@ -897,6 +925,7 @@ def search_chunks(
     limit: int = TOP_K,
     min_similarity: float | None = None,
     dedupe_by_group: bool = False,
+    max_per_site: int | None = None,
 ) -> dict:
     """Rank records against a query and return the scores. No LLM involved.
 
@@ -918,9 +947,18 @@ def search_chunks(
     26.8% of returned slots were a task already shown, and the slots they
     displaced were other customers.
 
+    `max_per_site` caps how many hits one `documents.site_key` may supply.
+    This is a different problem from `dedupe_by_group` and needs a separate
+    lever: records from one site are genuinely distinct, so grouping them would
+    be wrong, but on a corpus where one site supplies a third of the rows they
+    still take most of the slots — and "has anyone else hit this" is not
+    answered by naming one hospital five times. Records with no site recorded
+    are never capped against each other: NULL is not a site.
+
     Suppressed records are not hidden silently — each surviving hit carries
-    `group_size`, the number of records its group contributed, so a caller can
-    say "and 2 more entries on this task" rather than quietly dropping them.
+    `group_size` and `site_size`, the number of records it stands for on each
+    axis, so a caller can say "and 2 more entries on this task" or "and 3 more
+    from this site" rather than quietly dropping them.
     """
     q = (query or "").strip()
     if not q:
@@ -940,8 +978,12 @@ def search_chunks(
             # De-duplicating by group discards further rows after that, so it
             # needs a deeper pool or it returns short — measured crowding is
             # ~27% of slots, and the extra headroom covers the tail where one
-            # task supplies most of the candidates.
-            limit=max(limit * (8 if dedupe_by_group else 4), limit),
+            # task supplies most of the candidates. Capping per site discards
+            # more still, and discards it from the *densest* part of the pool,
+            # so it needs more headroom again: one site holds ~32% of the
+            # ticket corpus, and a query it dominates can supply most of the
+            # candidates from that one site alone.
+            limit=max(limit * _overfetch_factor(dedupe_by_group, max_per_site), limit),
             collection_id=collection_id,
         )
 
@@ -975,16 +1017,17 @@ def search_chunks(
         with SyncSessionLocal() as session:
             meta_rows = session.execute(
                 text(
-                    "SELECT id, external_id, group_key FROM documents "
+                    "SELECT id, external_id, group_key, site_key FROM documents "
                     "WHERE id = ANY(:ids)"
                 ),
                 {"ids": [r["doc_id"] for r in above]},
             ).all()
-        meta_by_id = {r[0]: (r[1], r[2]) for r in meta_rows}
+        meta_by_id = {r[0]: (r[1], r[2], r[3]) for r in meta_rows}
         for r in above:
-            ext, grp = meta_by_id.get(r["doc_id"], (None, None))
+            ext, grp, site = meta_by_id.get(r["doc_id"], (None, None, None))
             r["external_id"] = ext
             r["group_key"] = grp
+            r["site_key"] = site
 
     collapsed = 0
     if dedupe_by_group:
@@ -1009,9 +1052,43 @@ def search_chunks(
                 # group's best. The rest become a count on it.
                 first["group_size"] += 1
                 collapsed += 1
-        passing = kept[:limit]
+        survivors = kept
     else:
-        passing = above[:limit]
+        survivors = above
+
+    # Per-site cap. Applied *after* group de-duplication so the two compose:
+    # the group step decides which record represents each task, and this step
+    # decides how many of those one site may contribute. Running it first
+    # would let a site's quota be spent on three days of the same task.
+    site_collapsed = 0
+    if max_per_site is not None and max_per_site >= 1:
+        capped: list[dict] = []
+        per_site: dict[str, int] = {}
+        reps: dict[str, dict] = {}
+        for r in survivors:
+            site = r.get("site_key")
+            if not site:
+                # No site recorded. These are not a site called "unknown" —
+                # capping them together would hide unrelated customers behind
+                # one row, which is the failure this feature exists to stop.
+                r["site_size"] = 1
+                capped.append(r)
+                continue
+            seen = per_site.get(site, 0)
+            if seen < max_per_site:
+                per_site[site] = seen + 1
+                r["site_size"] = 1
+                reps.setdefault(site, r)
+                capped.append(r)
+            else:
+                # `survivors` is score-ordered, so the rows already kept are
+                # this site's best. Count the rest onto the site's first row
+                # rather than dropping them unrecorded.
+                reps[site]["site_size"] += 1
+                site_collapsed += 1
+        survivors = capped
+
+    passing = survivors[:limit]
 
     return {
         "matches": passing,
@@ -1022,6 +1099,11 @@ def search_chunks(
         # that cleared the floor, so it is a floor itself, not a census of
         # every sibling in the corpus.
         "collapsed": collapsed,
+        # Records withheld because their site had already supplied its
+        # allowance. Always 0 unless `max_per_site` was set. Counted
+        # separately from `collapsed` because the two mean different things to
+        # a reader: a folded repeat adds nothing, a capped site does.
+        "site_collapsed": site_collapsed,
         "best_similarity": best,
         "threshold": round(threshold, 4),
         # True when something was retrieved but nothing cleared the floor —
