@@ -43,6 +43,8 @@ Usage:
     .venv/bin/python scripts/sync_hodonest_worklog.py --collection hodo-worklog
     .venv/bin/python scripts/sync_hodonest_worklog.py --collection hodo-worklog --dry-run
     .venv/bin/python scripts/sync_hodonest_worklog.py --collection hodo-worklog --full
+    .venv/bin/python scripts/sync_hodonest_worklog.py --collection hodo-worklog \
+        --backfill-keys              # set group_key + site_key on rows indexed earlier
 """
 from __future__ import annotations
 
@@ -168,6 +170,83 @@ def build_body(r: dict, cap: int) -> str:
     return clean(f"{head}\n\n{body}", cap)
 
 
+def group_key_of(r: dict) -> str | None:
+    """The task these work-log lines are fragments of.
+
+    One task collects a line per engineer per day, and each line is a separate
+    document on purpose — aggregating a 196-entry umbrella task retrieves as a
+    blur. The cost of that choice lands at the top of a result list, where
+    three consecutive days of one task crowd out other customers. Recording
+    the parent lets search return one hit per task when the caller asks for
+    it, without changing how the corpus is indexed.
+    """
+    tid = (r.get("task_id") or "").strip()
+    return f"task:{tid}" if tid else None
+
+
+def site_key_of(r: dict) -> str | None:
+    """The customer site a work-log line belongs to.
+
+    `project.name` — the same field the provenance line shows first. Stored in
+    its own column so retrieval can cap how many slots one site takes, which
+    `group_key` cannot do: lines from one site are genuinely separate work, so
+    grouping them would be wrong.
+
+    Deliberately not embedded, for the reason `build_body` already gives about
+    the project name — it is near-constant across thousands of rows, so putting
+    it in the vector pulls unrelated lines together.
+    """
+    site = clean((r.get("project") or "").strip(), 160)
+    return site or None
+
+
+def backfill_keys(rows: list[dict], collection_id: str) -> int:
+    """Set `group_key` and `site_key` on rows indexed before those columns.
+
+    Pure UPDATE keyed on `external_id` — it does not touch chunks and does not
+    embed anything, so it is seconds rather than the ~20 minutes a `--full`
+    re-index of the same corpus costs. Scoped to one collection so it cannot
+    write over another corpus that happens to share an external id.
+
+    Both keys move together because they come from the same source row. A row
+    is updated when *either* differs, and a NULL from the source is written as
+    NULL rather than skipped — "this record has no site" has to be
+    expressible, or a corrected source could never clear a stale value.
+    """
+    triples = [
+        (f"worklog:{r['id']}", group_key_of(r), site_key_of(r)) for r in rows
+    ]
+    if not triples:
+        return 0
+    updated = 0
+    with SyncSessionLocal() as s:
+        for i in range(0, len(triples), 1000):
+            batch = triples[i:i + 1000]
+            res = s.execute(
+                sql("""
+                    UPDATE documents AS d
+                       SET group_key = v.group_key,
+                           site_key  = v.site_key
+                      FROM (SELECT unnest(CAST(:ext AS text[]))   AS external_id,
+                                   unnest(CAST(:grp AS text[]))   AS group_key,
+                                   unnest(CAST(:sk  AS text[]))   AS site_key) AS v
+                     WHERE d.external_id = v.external_id
+                       AND d.collection_id = :cid
+                       AND (d.group_key IS DISTINCT FROM v.group_key
+                            OR d.site_key IS DISTINCT FROM v.site_key)
+                """),
+                {
+                    "ext": [e for e, _, _ in batch],
+                    "grp": [g for _, g, _ in batch],
+                    "sk": [k for _, _, k in batch],
+                    "cid": collection_id,
+                },
+            )
+            updated += res.rowcount or 0
+        s.commit()
+    return updated
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--collection", required=True, help="collection id or slug")
@@ -180,6 +259,11 @@ def main() -> int:
     ap.add_argument("--max-chars", type=int, default=6000)
     ap.add_argument("--full", action="store_true", help="ignore the watermark")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--backfill-keys", "--backfill-group-keys",
+                    dest="backfill_keys", action="store_true",
+                    help="only set documents.group_key and documents.site_key "
+                         "on already-indexed rows; no embedding, no watermark "
+                         "change")
     args = ap.parse_args()
 
     with SyncSessionLocal() as s:
@@ -199,7 +283,7 @@ def main() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     state_file = STATE_DIR / f"hodonest-worklog-{slug}.json"
     since = "1970-01-01T00:00:00"
-    if state_file.exists() and not args.full:
+    if state_file.exists() and not args.full and not args.backfill_keys:
         try:
             since = json.loads(state_file.read_text())["watermark"]
         except (ValueError, KeyError):
@@ -213,7 +297,16 @@ def main() -> int:
     if args.dry_run:
         for r in rows[:5]:
             print(f"  worklog:{r['id'][:8]}…  {build_title(r)[:90]}")
+            print(f"      group_key={group_key_of(r)}")
             print(f"      {build_body(r, 160)[:160]!r}")
+        return 0
+
+    if args.backfill_keys:
+        # Deliberately leaves the watermark alone: this run indexed nothing,
+        # so advancing it would skip rows the next real sync must process.
+        n = backfill_keys(rows, collection_id)
+        print(f"backfill: {n} document(s) given group_key + site_key "
+              f"(of {len(rows)} source rows seen)")
         return 0
 
     t0 = time.perf_counter()
@@ -234,6 +327,8 @@ def main() -> int:
                 collection_id=collection_id,
                 doc_id=hashlib.sha256(external_id.encode()).hexdigest()[:32],
                 external_id=external_id,
+                group_key=group_key_of(r),
+                site_key=site_key_of(r),
             )
             chunks += res.chunks
             indexed += 1

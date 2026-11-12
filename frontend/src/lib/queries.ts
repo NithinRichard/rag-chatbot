@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   cancelBilling,
   confirmBillingPayment,
+  addCollectionMember,
   createApiKey,
   createCheckout,
   createConversation,
@@ -18,9 +19,14 @@ import {
   listAdminUsers,
   listBillingPayments,
   listApiKeys,
+  listCollectionMembers,
+  listCollections,
   listConversations,
   listDocuments,
   listShares,
+  removeCollectionMember,
+  searchCollection,
+  sendFeedback,
   renameConversation,
   revokeShare,
   revokeApiKey,
@@ -35,6 +41,12 @@ import {
   type ApiKeyListItem,
   type BillingPayment,
   type BillingStatus,
+  type CollectionMember,
+  type CollectionOut,
+  type FeedbackBody,
+  type FeedbackResult,
+  type SearchBody,
+  type SearchResult,
   type Conversation,
   type ConversationDetail,
   type DocumentIntelligenceOut,
@@ -52,6 +64,8 @@ const STATS_KEY = ["stats"] as const;
 const CONVS_KEY = ["conversations"] as const;
 const intelKey = (docId: string) => ["document-intelligence", docId] as const;
 const API_KEYS_KEY = ["api-keys"] as const;
+const COLLECTIONS_KEY = ["collections"] as const;
+const membersKey = (id: string) => ["collection-members", id] as const;
 const BILLING_KEY = ["billing-status"] as const;
 const BILLING_PAYMENTS_KEY = ["billing-payments"] as const;
 const SHARES_KEY = ["shares"] as const;
@@ -327,6 +341,86 @@ export function useStats() {
     queryFn: () => getStats(token!),
     enabled: !!token,
     staleTime: 15_000,
+  });
+}
+
+// ── Collections + retrieval-only search ──────────────────────────────────────
+
+export function useCollections() {
+  const { token } = useAuth();
+  return useQuery<CollectionOut[]>({
+    queryKey: COLLECTIONS_KEY,
+    queryFn: () => listCollections(token!),
+    enabled: !!token,
+    staleTime: 60_000,
+  });
+}
+
+/**
+ * One explicit search. A mutation rather than a query on purpose: retrieval
+ * costs an embedding plus an index lookup and runs ~0.44 s warm, so it must
+ * fire when the user asks for it and never on keystroke.
+ */
+export function useSearchMutation() {
+  const { token } = useAuth();
+  return useMutation<SearchResult, Error, SearchBody>({
+    mutationFn: (body) => searchCollection(token!, body),
+  });
+}
+
+/** Who may read one collection. Owner-only; a member gets a 404. */
+export function useCollectionMembers(collectionId: string | null) {
+  const { token } = useAuth();
+  return useQuery<CollectionMember[]>({
+    queryKey: membersKey(collectionId ?? ""),
+    queryFn: () => listCollectionMembers(token!, collectionId!),
+    enabled: !!token && !!collectionId,
+    staleTime: 30_000,
+    // A member asking for a roster they cannot see gets a 404, which is the
+    // intended answer. Retrying would produce the same 404 three times and
+    // delay the page settling.
+    retry: false,
+  });
+}
+
+export function useAddMemberMutation(collectionId: string | null) {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<CollectionMember, Error, { email: string }>({
+    mutationFn: ({ email }) => addCollectionMember(token!, collectionId!, email),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: membersKey(collectionId ?? "") });
+      // `member_count` lives on the collection row, so the corpus listing is
+      // stale until it refetches.
+      qc.invalidateQueries({ queryKey: COLLECTIONS_KEY });
+    },
+  });
+}
+
+export function useRemoveMemberMutation(collectionId: string | null) {
+  const { token } = useAuth();
+  const qc = useQueryClient();
+  return useMutation<void, Error, { memberId: string }>({
+    mutationFn: ({ memberId }) =>
+      removeCollectionMember(token!, collectionId!, memberId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: membersKey(collectionId ?? "") });
+      qc.invalidateQueries({ queryKey: COLLECTIONS_KEY });
+    },
+  });
+}
+
+/**
+ * Record a verdict on one returned hit.
+ *
+ * Deliberately not optimistic. The one failure mode that matters here is a
+ * label the reader believes exists and does not, so the row only shows a
+ * verdict as recorded once the server has said so.
+ */
+export function useFeedbackMutation() {
+  const { token } = useAuth();
+  return useMutation<FeedbackResult, Error, FeedbackBody>({
+    mutationFn: (body) => sendFeedback(token!, body),
   });
 }
 

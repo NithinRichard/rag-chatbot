@@ -7,6 +7,7 @@ import { RootRoute } from "./components/RootRoute";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SearchPage } from "./pages/SearchPage";
 import { AdminPage } from "./pages/AdminPage";
 import { SharedAnswerPage } from "./pages/SharedAnswerPage";
 import { BriefPage } from "./pages/BriefPage";
@@ -47,6 +48,7 @@ export default function App() {
               <Route path="/" element={<RootRoute />} />
               <Route element={<ProtectedRoute />}>
                 <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/search" element={<SearchPage />} />
                 <Route path="/admin" element={<AdminPage />} />
                 <Route path="/brief/:id" element={<BriefPage />} />
               </Route>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { FileText, LogOut, Menu, Moon, Plus, Settings, ShieldCheck, Sun, Trash2, X } from "lucide-react";
+import { FileText, LogOut, Menu, Moon, Plus, Search, Settings, ShieldCheck, Sun, Trash2, X } from "lucide-react";
 import { DocumentList } from "../components/DocumentList";
 import { DocumentIntelligencePanel } from "../components/DocumentIntelligencePanel";
 import { FileUpload } from "../components/FileUpload";
@@ -545,6 +545,14 @@ function DashboardContent() {
               <Moon size={15} strokeWidth={1.5} />
             )}
           </button>
+          <Link
+            to="/search"
+            aria-label="Prior work search"
+            title="Prior work search"
+            className="p-1.5 text-[var(--color-ink-muted)] hover:text-ink transition-colors"
+          >
+            <Search size={15} strokeWidth={1.5} />
+          </Link>
           <Link
             to="/settings"
             aria-label="Settings"

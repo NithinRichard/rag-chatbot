@@ -77,6 +77,11 @@ def record_blocking(
     *,
     endpoint: str,
     query: str,
+    # Supplied by a caller that needs the id *before* the row exists. The
+    # search route returns it so a reader can attach a verdict to that exact
+    # search; minting it here instead would mean the row had to be written
+    # before the response could be sent, which is the cost this avoids.
+    row_id: str | None = None,
     collection_id: str | None = None,
     user_id: Any = None,
     api_key_id: str | None = None,
@@ -93,7 +98,7 @@ def record_blocking(
     try:
         _write(
             {
-                "id": uuid.uuid4().hex,
+                "id": row_id or uuid.uuid4().hex,
                 "endpoint": endpoint[:32],
                 "user_id": str(user_id) if user_id else None,
                 "api_key_id": str(api_key_id)[:64] if api_key_id else None,
@@ -120,6 +125,121 @@ async def record(**kwargs: Any) -> None:
         await anyio.to_thread.run_sync(lambda: record_blocking(**kwargs))
     except Exception as e:
         logger.warning("retrieval log dispatch failed: %s: %s", type(e).__name__, e)
+
+
+# ------------------------------------------------------- feedback (floor labels)
+#
+# Two of the three rules above carry over unchanged: no retrieved content is
+# stored (only the question and the record's own external key), and the write
+# runs on its own short-lived session.
+#
+# The third one inverts. An audit row is a side effect of someone's search, so
+# losing it must not fail their request. A label *is* the request — the only
+# thing the click does. Swallowing that failure would show a reader their
+# verdict was recorded when it was not, and they would never find out. So this
+# path logs *and* raises, and the route turns it into a 500 the UI can show.
+
+_FEEDBACK_UPSERT = text(
+    """
+    INSERT INTO retrieval_feedback
+        (id, query_id, collection_id, user_id, query_hash, query_text,
+         external_id, similarity, threshold, rank, verdict)
+    VALUES
+        (:id, :query_id, :collection_id, :user_id, :query_hash, :query_text,
+         :external_id, :similarity, :threshold, :rank, :verdict)
+    ON CONFLICT (collection_id, query_hash, external_id, user_id)
+    DO UPDATE SET
+        verdict    = EXCLUDED.verdict,
+        similarity = EXCLUDED.similarity,
+        threshold  = EXCLUDED.threshold,
+        rank       = EXCLUDED.rank,
+        query_id   = EXCLUDED.query_id,
+        created_at = NOW()
+    """
+)
+
+
+def record_feedback_blocking(
+    *,
+    collection_id: str | None,
+    query: str,
+    external_id: str,
+    similarity: float,
+    verdict: str,
+    user_id: Any = None,
+    threshold: float | None = None,
+    rank: int | None = None,
+    query_id: str | None = None,
+) -> None:
+    """Record one verdict on one returned hit. Last write per person wins.
+
+    Re-voting overwrites rather than accumulating: two engineers disagreeing
+    about the same hit is signal worth keeping, one engineer clicking twice is
+    not. The unique constraint carries that distinction.
+    """
+    try:
+        _write_feedback(
+            {
+                "id": uuid.uuid4().hex,
+                "query_id": (query_id or None) and str(query_id)[:32],
+                "collection_id": collection_id,
+                "user_id": str(user_id) if user_id else None,
+                "query_hash": query_hash(query),
+                "query_text": (query or "")[:MAX_QUERY_CHARS],
+                "external_id": str(external_id)[:120],
+                "similarity": float(similarity),
+                "threshold": threshold,
+                "rank": rank,
+                "verdict": verdict,
+            }
+        )
+    except Exception as e:
+        logger.warning("feedback write failed: %s: %s", type(e).__name__, e)
+        raise
+
+
+def _write_feedback(row: dict) -> None:
+    with SyncSessionLocal() as session:
+        session.execute(_FEEDBACK_UPSERT, row)
+        session.commit()
+
+
+def feedback_count(collection_id: str | None) -> int:
+    """How many labels exist for a collection, by anyone."""
+    with SyncSessionLocal() as session:
+        return int(
+            session.execute(
+                text(
+                    "SELECT count(*) FROM retrieval_feedback "
+                    "WHERE :cid IS NULL OR collection_id = :cid"
+                ),
+                {"cid": collection_id},
+            ).scalar_one()
+            or 0
+        )
+
+
+def feedback_labels(collection_id: str | None = None) -> list[dict]:
+    """Every label for a collection — the input to the floor sweep.
+
+    Deliberately returns the raw rows rather than a summary: the sweep needs
+    each label's score to decide which side of a candidate threshold it falls
+    on, and any aggregation here would have to guess the thresholds in advance.
+    """
+    with SyncSessionLocal() as session:
+        rows = session.execute(
+            text(
+                """
+                SELECT query_hash, query_text, external_id, similarity,
+                       threshold, rank, verdict, user_id, created_at
+                  FROM retrieval_feedback
+                 WHERE :cid IS NULL OR collection_id = :cid
+                 ORDER BY created_at
+                """
+            ),
+            {"cid": collection_id},
+        ).mappings().all()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------- gap register
